@@ -169,7 +169,7 @@ Configuration is a version-1 JSON object with exactly these required keys:
   "audience": "https://cache-data.example.internal:8444",
   "certificate_file": "/etc/runway/service.crt",
   "private_key_file": "/etc/runway/service.key",
-  "signing_key_file": "/var/lib/runway-cache/signing.key",
+  "signing_key_file": "/etc/runway/signing-key.pem",
   "cache_data_ca_file": "/etc/runway/cache-data-ca.crt",
   "runway_url": "https://runway.example.com",
   "runway_credential_file": "/etc/runway/credential",
@@ -221,6 +221,13 @@ actions are needed.
   `ExecStart=/usr/local/bin/runway-controller --action cache-service --config /etc/runway/cache-service.json`
 
 Install the unit templates from `deploy/regional-cache/systemd/`.
+The units run as root with an empty capability bounding set, `NoNewPrivileges`,
+`ProtectSystem=strict` and `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`.
+cache-data writes only `/var/lib/runway-cache` and cannot read the grant signing
+key; cache-service writes nothing and cannot read cache-data's journal, spools
+or configuration. Initialization (`ExecStartPre=+…cache-service-init`) runs
+unsandboxed because it writes `/etc/runway`. Keep the signing key in
+`/etc/runway`, outside cache-data's state directory.
 Use `Restart=on-failure` for both units. Provision protected configuration and
 directories before starting either unit. Generate the service signing key
 locally (the service does this on first start), provision its public key in

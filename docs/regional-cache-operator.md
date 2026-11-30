@@ -25,7 +25,9 @@ bucket.
    on the controller host and enable it with
    `systemctl enable --now runway-cache-reconcile.service`. Install the service
    on one controller host and preserve its state directory across restarts.
-   For a custom `state_dir`, create the directory with root ownership and mode 0700.
+   For a custom `state_dir`, create the directory with root ownership and mode 0700,
+   and add it to `ReadWritePaths=` in a unit drop-in: the unit is read-only
+   everywhere except `/var/lib/runway/cache-reconcile`.
 4. Confirm that Runway Region lists the VM's mesh endpoint and public CA and
    that the token is consumed. Enable regional cache on the pool. See
    [monitoring](monitoring.md) for the reconcile metrics.

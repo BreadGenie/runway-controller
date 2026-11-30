@@ -10,6 +10,24 @@ ExecStart=/usr/local/bin/runway-controller --action cache-service --config /etc/
 Restart=on-failure
 RestartSec=5
 UMask=0077
+# The mesh ingress: root without capabilities, read-only everywhere. The signing
+# key already exists (cache-data's ExecStartPre creates it), so nothing is written.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# Mesh IPv6 listener, loopback cache-data, outbound HTTPS to the Runway site.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadOnlyPaths=/etc/runway
+# Never the data side's journal, spools or configuration, nor enrolment leftovers.
+InaccessiblePaths=-/var/lib/runway-cache -/etc/runway/cache-data.json -/etc/runway/cache-data.json.previous -/etc/runway/cache-data.json.new -/etc/runway/enrolment-token -/etc/runway/credential.pending -/etc/runway/credential.lock
 
 [Install]
 WantedBy=multi-user.target

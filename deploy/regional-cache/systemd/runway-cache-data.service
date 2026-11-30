@@ -5,11 +5,34 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStartPre=/usr/local/bin/runway-controller --action cache-service-init --config /etc/runway/cache-service.json
+# Initialization writes /etc/runway (cache-data.json, TLS identity, signing key),
+# so it runs unsandboxed ("+"); the long-running data service below does not.
+ExecStartPre=+/usr/local/bin/runway-controller --action cache-service-init --config /etc/runway/cache-service.json
 ExecStart=/usr/local/bin/runway-controller --action cache-data --config /etc/runway/cache-data.json
 Restart=on-failure
 RestartSec=5
 UMask=0077
+# Root without capabilities: it can still read its own root-owned private files,
+# which the protected-file checks require, but cannot override file permissions.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# Loopback TLS listener plus outbound HTTPS to the Runway site and Cargo storage.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/runway-cache
+ReadOnlyPaths=/etc/runway
+# Only the data side's configuration, TLS identity and Runway credential. The
+# grant signing key, the service's configuration and enrolment leftovers stay
+# with cache-service and the operator CLI.
+InaccessiblePaths=-/etc/runway/signing-key.pem -/etc/runway/cache-service.json -/etc/runway/enrolment-token -/etc/runway/credential.pending -/etc/runway/credential.lock
 
 [Install]
 WantedBy=multi-user.target

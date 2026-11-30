@@ -11,6 +11,23 @@ RestartSec=5
 UMask=0077
 StateDirectory=runway/cache-reconcile
 StateDirectoryMode=0700
+# Root without capabilities, read-only except its state directory. A custom
+# state_dir outside /var/lib/runway/cache-reconcile needs a drop-in adding it
+# to ReadWritePaths.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# Loopback metrics plus outbound HTTPS to Runway and Atlas.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadOnlyPaths=/etc/runway
 
 [Install]
 WantedBy=multi-user.target

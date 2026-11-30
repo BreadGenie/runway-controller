@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -58,5 +59,42 @@ func TestReleaseTLSIdentity(t *testing.T) {
 	}
 	if err := prepareCacheServiceTLS(c, local, "runway-cache-svc.example.test"); err == nil {
 		t.Fatal("accepted partial identity")
+	}
+}
+
+// The released units are the only containment between the mesh ingress and
+// the data side's journal and keys, so their hardening is pinned here.
+func TestRegionalCacheUnitsAreSandboxed(t *testing.T) {
+	units := map[string][]string{
+		"runway-cache-service.service": {
+			"ReadOnlyPaths=/etc/runway",
+			"InaccessiblePaths=-/var/lib/runway-cache ",
+			" -/etc/runway/cache-data.json ",
+		},
+		"runway-cache-data.service": {
+			"ExecStartPre=+/usr/local/bin/runway-controller --action cache-service-init ",
+			"ReadWritePaths=/var/lib/runway-cache\n",
+			"InaccessiblePaths=-/etc/runway/signing-key.pem ",
+		},
+		"runway-cache-reconcile.service": {"StateDirectory=runway/cache-reconcile\n"},
+	}
+	common := []string{
+		"CapabilityBoundingSet=\n", "NoNewPrivileges=yes\n", "ProtectSystem=strict\n",
+		"ProtectHome=yes\n", "PrivateTmp=yes\n", "PrivateDevices=yes\n",
+		"RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\n", "UMask=0077\n",
+	}
+	for name, want := range units {
+		raw, err := os.ReadFile(filepath.Join("deploy", "regional-cache", "systemd", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range append(common, want...) {
+			if !strings.Contains(string(raw), line) {
+				t.Errorf("%s lacks %q", name, line)
+			}
+		}
+		if strings.Contains(string(raw), "\nUser=") {
+			t.Errorf("%s: protected-file checks require root ownership of the reader", name)
+		}
 	}
 }
