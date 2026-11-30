@@ -117,7 +117,21 @@ func readProtectedCacheFileLimit(path string, private bool, limit int64) ([]byte
 // group or world permissions. Checks apply to the opened descriptor, so a swap
 // after them cannot substitute another file.
 func readOwnedPrivateFile(path string, limit int64) ([]byte, error) {
+	data, err := readOwnedFile(path, true, limit)
+	if err != nil {
+		return nil, errCacheInvalid
+	}
+	return data, nil
+}
+
+// readOwnedFile is readOwnedPrivateFile that also admits group/world-readable
+// (never writable) files when private is false, and reports a missing file as
+// os.ErrNotExist so callers can tell absence from refusal.
+func readOwnedFile(path string, private bool, limit int64) ([]byte, error) {
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, os.ErrNotExist
+	}
 	if err != nil {
 		return nil, errCacheInvalid
 	}
@@ -127,7 +141,8 @@ func readOwnedPrivateFile(path string, limit int64) ([]byte, error) {
 		return nil, errCacheInvalid
 	}
 	metadata, ok := info.Sys().(*syscall.Stat_t)
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || !ok || int(metadata.Uid) != os.Geteuid() || metadata.Nlink != 1 || info.Size() > limit {
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 || private && info.Mode().Perm()&0077 != 0 ||
+		!ok || int(metadata.Uid) != os.Geteuid() || metadata.Nlink != 1 || info.Size() > limit {
 		return nil, errCacheInvalid
 	}
 	data, err := io.ReadAll(io.LimitReader(file, limit+1))
@@ -135,6 +150,39 @@ func readOwnedPrivateFile(path string, limit int64) ([]byte, error) {
 		return nil, errCacheInvalid
 	}
 	return data, nil
+}
+
+// writePrivateFileAtomic publishes data at path as a fresh 0600 file: an
+// exclusive temporary in the same directory, synced, renamed over path (which
+// replaces a symlink rather than writing through it), then the directory is
+// synced so the rename survives a crash.
+func writePrivateFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+"-")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	defer os.Remove(name)
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err = os.Rename(name, path); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // cacheSocketDirectoryGroup admits only the jailed Firecracker's group (mode

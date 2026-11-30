@@ -140,3 +140,59 @@ func TestCacheServiceHasNoConfigureRoute(t *testing.T) {
 		}
 	}
 }
+
+// The current and pending credentials are read without following links and
+// only from private single-link files; nothing is sent for a refused file.
+func TestCacheCredentialExchangeRefusesUnsafeFiles(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	valid := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	for _, test := range []struct {
+		name  string
+		setup func(t *testing.T, credential string)
+	}{
+		{"symlinked credential", func(t *testing.T, credential string) {
+			target := credential + ".target"
+			if os.WriteFile(target, []byte(valid), 0600) != nil || os.Symlink(target, credential) != nil {
+				t.Fatal("fixture")
+			}
+		}},
+		{"group-readable credential", func(t *testing.T, credential string) {
+			if os.WriteFile(credential, []byte(valid), 0640) != nil || os.Chmod(credential, 0640) != nil {
+				t.Fatal("fixture")
+			}
+		}},
+		{"multiply linked credential", func(t *testing.T, credential string) {
+			if os.WriteFile(credential, []byte(valid), 0600) != nil || os.Link(credential, credential+".copy") != nil {
+				t.Fatal("fixture")
+			}
+		}},
+		{"symlinked pending credential", func(t *testing.T, credential string) {
+			target := credential + ".target"
+			if os.WriteFile(target, []byte(valid), 0600) != nil || os.Symlink(target, credential+".pending") != nil {
+				t.Fatal("fixture")
+			}
+		}},
+		{"world-readable pending credential", func(t *testing.T, credential string) {
+			if os.WriteFile(credential+".pending", []byte(valid), 0644) != nil || os.Chmod(credential+".pending", 0644) != nil {
+				t.Fatal("fixture")
+			}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			c := cacheServiceConfig{RegionID: "blr-1", Listen: "[fdaa:1::7]:8443", CentralURL: server.URL,
+				CacheDataCAFile: filepath.Join(dir, "ca"), CentralTokenFile: filepath.Join(dir, "credential")}
+			test.setup(t, c.CentralTokenFile)
+			before := requests.Load()
+			err := exchangeCacheCredential(t.Context(), c, server.Client(), false, func() (string, error) { return "one-use", nil })
+			if err == nil || requests.Load() != before {
+				t.Fatalf("unsafe file was used: %v", err)
+			}
+		})
+	}
+}

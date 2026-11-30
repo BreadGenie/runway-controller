@@ -98,3 +98,60 @@ func TestRegionalCacheUnitsAreSandboxed(t *testing.T) {
 		}
 	}
 }
+
+func TestReleaseReplaceNeverWritesThroughLinks(t *testing.T) {
+	dir := t.TempDir()
+	victim := filepath.Join(dir, "victim")
+	if err := os.WriteFile(victim, []byte("untouched"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	untouched := func() {
+		t.Helper()
+		if raw, err := os.ReadFile(victim); err != nil || string(raw) != "untouched" {
+			t.Fatalf("wrote through a link: %q %v", raw, err)
+		}
+	}
+
+	// A symlink in place of the config is refused, not followed or replaced.
+	config := filepath.Join(dir, "config")
+	if err := os.Symlink(victim, config); err != nil {
+		t.Fatal(err)
+	}
+	if err := releaseReplace(config, []byte("new")); err == nil {
+		t.Fatal("accepted a symlinked config")
+	}
+	untouched()
+
+	// A planted .previous symlink is replaced, not written through.
+	config = filepath.Join(dir, "config2")
+	if err := os.WriteFile(config, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, config+".previous"); err != nil {
+		t.Fatal(err)
+	}
+	if err := releaseReplace(config, []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	untouched()
+	if info, err := os.Lstat(config + ".previous"); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf(".previous is not a fresh file: %v %v", info, err)
+	}
+
+	// A hard-linked or group-writable config is refused.
+	hard := filepath.Join(dir, "config3")
+	if err := os.Link(victim, hard); err != nil {
+		t.Fatal(err)
+	}
+	if err := releaseReplace(hard, []byte("new")); err == nil {
+		t.Fatal("accepted a multiply linked config")
+	}
+	untouched()
+	loose := filepath.Join(dir, "config4")
+	if err := os.WriteFile(loose, []byte("old"), 0620); err != nil || os.Chmod(loose, 0620) != nil {
+		t.Fatal(err)
+	}
+	if err := releaseReplace(loose, []byte("new")); err == nil {
+		t.Fatal("accepted a group-writable config")
+	}
+}
