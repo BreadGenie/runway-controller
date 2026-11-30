@@ -110,6 +110,37 @@ def provision(entries, directory, get=fetch):
         path.write_bytes(data)
 
 
+def _version_key(version):
+    return tuple(int(part) for part in version[1:].split("."))
+
+
+def review_checklist(entries, found):
+    """Markdown a human must work through before merging: a source diff per candidate.
+
+    Tests and manifest shape cannot tell a compromised upstream release from a good
+    one, so every new pin is compared against the pin it most closely follows.
+    """
+    if not found:
+        return ""
+    lines = ["## Human review required before merge", "",
+             "The checks above prove shape and relay behaviour, not that the release content is benign. "
+             "For each candidate, read the diff of its `dist/` bundles and `action.yml` against the previous pin, "
+             "then tick the box and note anything unexpected (new network endpoints, credential or env access, "
+             "obfuscated code, changed entrypoints).", ""]
+    for repo, version, commit in found:
+        pins = sorted({(e["version"], e["commit"]) for e in entries if e["repo"] == repo},
+                      key=lambda pin: _version_key(pin[0]))
+        older = [pin for pin in pins if _version_key(pin[0]) < _version_key(version)]
+        previous = older[-1] if older else (pins[-1] if pins else None)
+        if previous:
+            link = f"https://github.com/{repo}/compare/{previous[1]}...{commit}"
+            lines.append(f"- [ ] `{repo}` {previous[0]} → {version}: [diff]({link}) (`dist/`, `action.yml`)")
+        else:
+            lines.append(f"- [ ] `{repo}` {version}: no previous pin; review https://github.com/{repo}/tree/{commit} in full")
+    lines.append("")
+    return "\n".join(lines)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true")
@@ -131,6 +162,7 @@ def main():
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
             summary.write("## Cache allowlist candidates\n" + json.dumps(additions, indent=2) + "\n")
+            summary.write(review_checklist(entries, found))
 
 
 if __name__ == "__main__":

@@ -78,3 +78,15 @@ class UpdateTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bot.resolve(("astral-sh/setup-uv", version, self.sha),
                             lambda url: b"  main: dist/unknown/index.js\n" if url.endswith("action.yml") else b"bundle")
+
+
+class ReviewTests(unittest.TestCase):
+    def test_review_checklist_diffs_each_candidate_against_its_previous_pin(self):
+        entries = [{"repo": "actions/cache", "version": v, "commit": c}
+                   for v, c in (("v4.2.0", "1" * 40), ("v4.3.0", "2" * 40), ("v5.0.0", "4" * 40))]
+        found = [("actions/cache", "v4.4.0", "3" * 40), ("actions/setup-node", "v6.0.0", "5" * 40)]
+        text = bot.review_checklist(entries, found)
+        self.assertIn("Human review required", text)
+        self.assertIn(f"- [ ] `actions/cache` v4.3.0 → v4.4.0: [diff](https://github.com/actions/cache/compare/{'2' * 40}...{'3' * 40})", text)
+        self.assertIn(f"- [ ] `actions/setup-node` v6.0.0: no previous pin", text)
+        self.assertEqual(bot.review_checklist(entries, []), "")

@@ -39,9 +39,12 @@ The daily and manually dispatched `Cache allowlist` workflow tracks every major
 tag at or above the oldest pinned major, including newly published majors. It
 ignores releases without a major tag, retains every tested pin, resolves manifests
 and fetches bundles by full commit. It runs vet, race tests and every pinned relay
-scenario before opening an idempotent `bot/cache-allowlist-<versions>` PR. Failures
-appear in the run summary and produce no PR. Review and merge the PR, then rebuild
-and deploy the wrapper through the normal deployment process.
+scenario before opening an idempotent draft `bot/cache-allowlist-<versions>` PR.
+Failures appear in the run summary and produce no PR. The checks prove shape and
+relay behaviour, not that upstream content is benign, so the PR body lists a diff
+link per candidate against the previous pin. Read each bundle diff, tick its box,
+then mark the PR ready and merge it; rebuild and deploy the wrapper through the
+normal deployment process.
 
 Manual fallback from the repository root:
 
