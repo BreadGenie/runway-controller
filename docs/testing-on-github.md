@@ -73,7 +73,7 @@ The config:
 }
 ```
 
-`central_url` must be loopback or the controller refuses plaintext HTTP. The credential is
+`central_url` must be loopback or the controller refuses plaintext HTTP. Plaintext loopback is safe only on a single-user host: any local process that binds the port while the tunnel is down receives the credential (see [pilot](pilot.md)). The credential is
 `api_key:api_secret` for the pool's `controller_user`; read it from the site, do not paste it
 into a committed file.
 

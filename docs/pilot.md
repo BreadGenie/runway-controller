@@ -84,6 +84,8 @@ ssh -N -L 127.0.0.1:8003:127.0.0.1:8000 operator@runway.example.com
 
 Set `"central_url": "http://127.0.0.1:8003"` and, when the backend routes by virtual host, `"central_host": "runway.example.com"` to match the configured site. Never forward to a non-loopback backend port.
 
+This loopback mode is for testing on a host where no other account can log in. Any local process that binds `127.0.0.1:8003` before the tunnel is up, or after it drops, receives the plaintext `api_key:api_secret`. The controller prints a warning at startup when `central_url` is HTTP. Use HTTPS on shared hosts.
+
 The controller uses the same GitHub authentication as the other CLI commands: the current `gh` credential, or `RUNWAY_GITHUB_APP_CLIENT_ID`, `RUNWAY_GITHUB_APP_INSTALLATION_ID`, and `RUNWAY_GITHUB_APP_PRIVATE_KEY_FILE` (a mode-`0600`, single-link regular file owned by the account running the command; a symlink is refused). GitHub App and Runway credentials remain outside guests. JIT material travels through stdin to the guest and is consumed by its runner wrapper.
 
 ```sh

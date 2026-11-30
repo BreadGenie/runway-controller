@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -23,6 +24,10 @@ func runController(path string) error {
 	}
 	if cfg.OwnerID == "" {
 		cfg.OwnerID = uuid.NewString()
+	}
+	if strings.EqualFold(strings.SplitN(cfg.CentralURL, ":", 2)[0], "http") {
+		// Any local account that binds the port first receives the credential.
+		fmt.Fprintln(os.Stderr, "warning: central_url is plaintext loopback HTTP; use it only on a single-user host while the tunnel is up")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
