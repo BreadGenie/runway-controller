@@ -1422,6 +1422,47 @@ esac
         self.assertLess(repair, first_apt,
                         'the repair has to happen before apt can fail on it')
 
+    def test_the_profile_runs_the_mariadb_setup_script_only_after_its_pin_matches(self):
+        """The vendor script runs as root in every image, so it is pinned like the archives.
+
+        It is downloaded to a file, checked against its digest, and only then run. Piping
+        it straight into bash would run whatever the mirror served that day.
+        """
+        text = (GUEST / 'prepare-frappe-image.sh').read_text()
+        self.assertNotRegex(text, r'\|\s*bash\b', 'nothing fetched is piped into a shell')
+        self.assertRegex(text, r'readonly mariadb_repo_setup_sha256=[0-9a-f]{64}\n')
+        check = text.index('"$mariadb_repo_setup_sha256" "$mariadb_repo_setup" | sha256sum --check')
+        run = text.index('bash "$mariadb_repo_setup"')
+        self.assertLess(text.index('--output "$mariadb_repo_setup"'), check)
+        self.assertLess(check, run, 'the script runs only after it matches')
+        guard = text[check:run]
+        self.assertIn('exit 1', guard, 'a mismatch stops the build')
+        self.assertIn("printf 'MARIADB_REPO_SETUP_SHA256=%s\\n'", text)
+
+    def test_the_mariadb_pin_check_fails_closed_on_a_changed_script(self):
+        """Run the recipe's own check against a tampered and a missing script."""
+        text = (GUEST / 'prepare-frappe-image.sh').read_text()
+        pin = re.search(r'readonly mariadb_repo_setup_sha256=([0-9a-f]{64})', text).group(1)
+        start = text.index('if ! printf \'%s  %s\\n\' "$mariadb_repo_setup_sha256"')
+        end = text.index('\nfi\n', start) + len('\nfi\n')
+        check = text[start:end]
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / 'mariadb_repo_setup'
+            cases = (('tampered', b'echo owned\n'), ('missing', None))
+            for name, content in cases:
+                with self.subTest(case=name):
+                    if content is None:
+                        script.unlink(missing_ok=True)
+                    else:
+                        script.write_bytes(content)
+                    result = subprocess.run(
+                        ['bash', '-c', f'set -euo pipefail\nmariadb_repo_setup_sha256={pin}\n'
+                         f'mariadb_repo_setup={script}\n{check}echo ran\n'],
+                        capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertNotIn('ran', result.stdout)
+                    self.assertIn('does not match its pinned sha256', result.stderr)
+
     def test_the_profile_does_not_build_under_an_upgrade(self):
         """unattended-upgrades holds the dpkg lock on every boot, so the first apt fails.
 
