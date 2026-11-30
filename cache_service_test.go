@@ -321,3 +321,86 @@ func serviceAuthorityFixture(t *testing.T, s *cacheService) (*cacheServiceAuthor
 	binding := cacheGuestBinding{service: true, TenantID: lease.TenantID, VMID: lease.VMID, RunnerID: lease.RunnerID, RunnerName: lease.RunnerName, Repository: lease.Repository, ExpiresAt: lease.Deadline}
 	return &cacheServiceAuthority{regionID: s.config.RegionID, central: s.central, address: address, lease: lease}, binding
 }
+
+type failingCacheCentral struct{}
+
+func (failingCacheCentral) lease(context.Context, netip.Addr) (cacheServiceLease, error) {
+	return cacheServiceLease{}, errCacheJobNotFound
+}
+
+// Translate is authorized by source address, so a session whose lease Central
+// no longer reports for that address must stop serving, even before the old
+// lease's deadline, and the address must be free for the new lease's setup.
+func TestCacheServiceTranslateRechecksTheLease(t *testing.T) {
+	translate := func(s *cacheService) int {
+		r := httptest.NewRequest("GET", "/_apis/artifactcache/cache?keys=x&version=v", nil)
+		r.RemoteAddr = servicePeer
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return w.Code
+	}
+	enabled := func(t *testing.T) (*cacheService, *cacheServiceSession, cacheServiceLease) {
+		s, test := serviceFixture(t, nil, 200, false)
+		if got := serviceSetup(t, s, test.setup, servicePeer); got != "enabled" {
+			t.Fatal(got)
+		}
+		host := s.sessions["fdaa:1:0:2::7"]
+		return s, host, host.lease
+	}
+	stale := func(host *cacheServiceSession, age time.Duration) {
+		host.checkMu.Lock()
+		host.checked = time.Now().Add(-age)
+		host.checkMu.Unlock()
+	}
+
+	t.Run("unchanged lease keeps serving", func(t *testing.T) {
+		s, host, lease := enabled(t)
+		s.central = changedCacheCentral{lease}
+		stale(host, cacheServiceLeaseRecheck+time.Second)
+		if code := translate(s); code != 204 {
+			t.Fatal(code)
+		}
+		if time.Since(host.checked) > time.Second {
+			t.Fatal("confirmation not recorded")
+		}
+	})
+	for name, change := range map[string]func(*cacheServiceLease){
+		"reassigned": func(l *cacheServiceLease) { l.Lease, l.VMID = "lease-2", "vm-8" },
+		"ended":      func(l *cacheServiceLease) { l.Deadline = time.Now().Add(-time.Second) },
+		"other job":  func(l *cacheServiceLease) { j := *l.Job; j.RunID++; l.Job = &j },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, host, lease := enabled(t)
+			change(&lease)
+			s.central = changedCacheCentral{lease}
+			if code := translate(s); code != 204 {
+				t.Fatal("rechecked inside the interval", code)
+			}
+			stale(host, cacheServiceLeaseRecheck+time.Second)
+			if code := translate(s); code != http.StatusForbidden {
+				t.Fatal("served a changed lease", code)
+			}
+			if !host.session.done() {
+				t.Fatal("session not revoked")
+			}
+			if code := translate(s); code != http.StatusForbidden {
+				t.Fatal("revoked session served again", code)
+			}
+		})
+	}
+	t.Run("Central error has a bounded grace", func(t *testing.T) {
+		s, host, _ := enabled(t)
+		s.central = failingCacheCentral{}
+		stale(host, cacheServiceLeaseRecheck+time.Second)
+		if code := translate(s); code != 204 {
+			t.Fatal("a Central blip cut off the cache", code)
+		}
+		stale(host, cacheServiceLeaseGrace+time.Second)
+		if code := translate(s); code != http.StatusForbidden {
+			t.Fatal("served past the grace without confirmation", code)
+		}
+		if host.session.done() {
+			t.Fatal("an unconfirmed lease was revoked rather than paused")
+		}
+	})
+}

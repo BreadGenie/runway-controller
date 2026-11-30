@@ -203,7 +203,7 @@ forwarded headers. The layout is `fdaa | region (16) | tenant (32) |
 padding (48) | VM (16)`. The service refuses other prefixes, other regions,
 IPv4 and tenant zero. The Runway site must return the same address, tenant
 and region, with an unexpired lease and verified job evidence matching the
-guest context. Renewal rechecks the same lease and job. Setup shares a
+guest context. Renewal rechecks the same lease and job. Cache requests reconfirm the lease with the Runway site every 30 seconds: a different or ended lease for the address revokes the session at once (so a reused address never inherits the old job's grant), and a site error is tolerated for one more interval before requests are refused. Setup shares a
 2.5-second deadline. Each lease permits one enabled setup. The service keeps
 bounded nonce and session state until lease expiry or process restart.
 
