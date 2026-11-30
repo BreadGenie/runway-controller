@@ -256,7 +256,10 @@ Managed objects live under `managed/<service-id>/<tenant>/…`. The random
 service id is created with the first journal and has the same durability and
 custody: upgrades and migrations retain it, while VM recreation without a
 journal gets a new id and never reads or adopts older objects. Startup needs no
-reset or tenant enumeration. Enabling a pool in Runway is sufficient; no team
+reset or tenant enumeration. All Teams share one 256-entry index. A Team holds at most 128
+entries and evicts its own least recently used entry past that; under a full
+index or byte pressure, eviction takes from the Team holding the most entries
+or bytes first, so no Team can starve or evict the others. Enabling a pool in Runway is sufficient; no team
 registry or service configuration change is needed.
 
 On bucket use, background maintenance writes a secret-free timestamp marker at

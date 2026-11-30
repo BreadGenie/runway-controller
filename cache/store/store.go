@@ -53,6 +53,9 @@ const (
 	maxTotalBytes    = 4 << 30
 	maxPhysicalBytes = 64 << 30
 	maxEntries       = 256
+	// maxTenantEntries bounds one managed tenant's share of the shared index, so
+	// no Team can hold every slot. Standalone (tenant zero) is a single tenant.
+	maxTenantEntries = maxEntries / 2
 	maxTickets       = 1024
 	maxChunkBytes    = 32 << 20
 	ticketLifetime   = time.Minute
@@ -361,8 +364,48 @@ func (s *Server) usage(repository string) (repo, total int64) {
 	return
 }
 
-// evict hides least-recently used published entries until size fits. It
-// reports whether the space is free now (true) or after a sweep (false).
+// entryTenant is the routed tenant of an entry; standalone entries are tenant 0.
+func entryTenant(e *entry) int64 {
+	tenant, _ := repositoryTenant(e.repository)
+	return tenant
+}
+
+// evictable reports whether an entry may be hidden to make room.
+func (s *Server) evictable(e *entry) bool {
+	return !e.hidden && e.published && e.pins == 0 && !s.hasReaders(e.id)
+}
+
+// victim picks the next entry to hide among the candidates: one from the
+// tenant with the largest visible share (by weight), least recently used
+// within it. With one tenant this is plain LRU; with several, a tenant under
+// pressure evicts its own entries before anyone else's once it is the largest.
+func (s *Server) victim(candidate func(*entry) bool, weight func(*entry) int64) *entry {
+	share := map[int64]int64{}
+	for _, e := range s.entries {
+		if !e.hidden {
+			share[entryTenant(e)] += weight(e)
+		}
+	}
+	var best *entry
+	for _, e := range s.entries {
+		if !s.evictable(e) || !candidate(e) {
+			continue
+		}
+		if best == nil {
+			best = e
+			continue
+		}
+		es, bs := share[entryTenant(e)], share[entryTenant(best)]
+		if es > bs || es == bs && (e.accessed.Before(best.accessed) || e.accessed.Equal(best.accessed) && e.id < best.id) {
+			best = e
+		}
+	}
+	return best
+}
+
+// evict hides published entries until size fits: from the same repository
+// under its quota, otherwise from the largest tenant first. It reports whether
+// the space is free now (true) or after a sweep (false).
 func (s *Server) evict(repository string, size int64) (fits, possible bool) {
 	for {
 		repo, total := s.usage(repository)
@@ -381,19 +424,52 @@ func (s *Server) evict(repository string, size int64) (fits, possible bool) {
 		if visibleRepo+size <= s.config.QuotaBytes && visibleTotal+size <= s.config.TotalBytes {
 			return false, true
 		}
-		var oldest *entry
-		for _, e := range s.entries {
-			if e.hidden || !e.published || e.pins > 0 || s.hasReaders(e.id) || visibleRepo+size > s.config.QuotaBytes && e.repository != repository {
-				continue
-			}
-			if oldest == nil || e.accessed.Before(oldest.accessed) || e.accessed.Equal(oldest.accessed) && e.id < oldest.id {
-				oldest = e
-			}
-		}
+		repoBound := visibleRepo+size > s.config.QuotaBytes
+		oldest := s.victim(func(e *entry) bool { return !repoBound || e.repository == repository },
+			func(e *entry) int64 { return e.size })
 		if oldest == nil {
 			return false, false
 		}
 		s.hide(oldest)
+	}
+}
+
+// evictSlot frees an index slot for tenant: hidden entries hold theirs until
+// the sweeper deletes them. A managed tenant at its cap evicts its own oldest
+// entry; a full index evicts from the tenant holding the most entries.
+func (s *Server) evictSlot(tenant int64) (free, possible bool) {
+	limit := maxEntries
+	if tenant != 0 {
+		limit = maxTenantEntries
+	}
+	for {
+		var count, visible, own, ownVisible int
+		for _, e := range s.entries {
+			count++
+			mine := entryTenant(e) == tenant
+			if mine {
+				own++
+			}
+			if !e.hidden {
+				visible++
+				if mine {
+					ownVisible++
+				}
+			}
+		}
+		if count < maxEntries && own < limit {
+			return true, true
+		}
+		if visible < maxEntries && ownVisible < limit {
+			return false, true
+		}
+		ownBound := ownVisible >= limit
+		e := s.victim(func(e *entry) bool { return !ownBound || entryTenant(e) == tenant },
+			func(*entry) int64 { return 1 })
+		if e == nil {
+			return false, false
+		}
+		s.hide(e)
 	}
 }
 
@@ -423,17 +499,19 @@ func (s *Server) reserve(w http.ResponseWriter, r *http.Request, scope Scope) {
 				return
 			}
 		}
+		tenant, _ := repositoryTenant(scope.Repository)
+		slot, slotPossible := s.evictSlot(tenant)
 		fits, possible := s.evict(scope.Repository, input.Size)
-		hasSlot := len(s.entries) < maxEntries
-		if fits && hasSlot {
+		if fits && slot {
 			s.reserveLocked(w, r, scope, input.Key, input.Version, input.Size)
 			s.mu.Unlock()
 			return
 		}
 		s.mu.Unlock()
 		// Eviction frees space only once the sweeper deletes the objects. Run
-		// one sweep now (it honours the outage backoff), then retry once.
-		if attempt > 0 || !possible && hasSlot {
+		// one sweep now (it honours the outage backoff), then retry once. A
+		// tenant whose own reservations fill its share is refused alone.
+		if attempt > 0 || !possible || !slotPossible {
 			fail(w, http.StatusConflict)
 			return
 		}
