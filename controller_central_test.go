@@ -346,6 +346,61 @@ func TestCentralCredentialRejectsReadableFilesAndSymlinks(t *testing.T) {
 	if _, err := newCentralRPC(controllerConfig{CentralURL: "https://central.example.com", CredentialFile: link}); err == nil {
 		t.Fatal("accepted credential symlink")
 	}
+	if _, err := newCentralRPC(controllerConfig{CentralURL: "https://central.example.com", CredentialFile: path}); err != nil {
+		t.Fatalf("refused a private credential: %v", err)
+	}
+	hard := filepath.Join(dir, "hard")
+	if err := os.Link(path, hard); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newCentralRPC(controllerConfig{CentralURL: "https://central.example.com", CredentialFile: path}); err == nil {
+		t.Fatal("accepted a multiply linked credential")
+	}
+}
+
+func TestOwnedPrivateFileRefusesUnsafeCustody(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, mode os.FileMode) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("key:secret"), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	private := write("private", 0600)
+	if data, err := readOwnedPrivateFile(private, 4096); err != nil || string(data) != "key:secret" {
+		t.Fatalf("private file refused: %q %v", data, err)
+	}
+	if _, err := readOwnedPrivateFile(private, 4); err == nil {
+		t.Fatal("accepted a file over the limit")
+	}
+	for _, mode := range []os.FileMode{0640, 0604, 0660} {
+		if _, err := readOwnedPrivateFile(write("mode-"+mode.String(), mode), 4096); err == nil {
+			t.Fatalf("accepted mode %v", mode)
+		}
+	}
+	link := filepath.Join(dir, "symlink")
+	if err := os.Symlink(private, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readOwnedPrivateFile(link, 4096); err == nil {
+		t.Fatal("followed a symlink")
+	}
+	if _, err := readOwnedPrivateFile(dir, 4096); err == nil {
+		t.Fatal("accepted a directory")
+	}
+	if os.Geteuid() == 0 {
+		foreign := write("foreign", 0600)
+		if err := os.Chown(foreign, 65534, 65534); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readOwnedPrivateFile(foreign, 4096); err == nil {
+			t.Fatal("accepted a file owned by another user")
+		}
+	}
 }
 
 func TestCentralRenewRejectsChangedPoolIdentity(t *testing.T) {

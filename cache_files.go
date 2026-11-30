@@ -110,6 +110,33 @@ func readProtectedCacheFileLimit(path string, private bool, limit int64) ([]byte
 	return io.ReadAll(io.LimitReader(file, limit+1))
 }
 
+// readOwnedPrivateFile reads a credential the way readProtectedCacheFile does,
+// for processes that may run as an operator account rather than root: the
+// final path component must not be a symlink, and the opened file must be a
+// single-link regular file owned by this process's effective user with no
+// group or world permissions. Checks apply to the opened descriptor, so a swap
+// after them cannot substitute another file.
+func readOwnedPrivateFile(path string, limit int64) ([]byte, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, errCacheInvalid
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, errCacheInvalid
+	}
+	metadata, ok := info.Sys().(*syscall.Stat_t)
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || !ok || int(metadata.Uid) != os.Geteuid() || metadata.Nlink != 1 || info.Size() > limit {
+		return nil, errCacheInvalid
+	}
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil || int64(len(data)) > limit {
+		return nil, errCacheInvalid
+	}
+	return data, nil
+}
+
 // cacheSocketDirectoryGroup admits only the jailed Firecracker's group (mode
 // 3770). Firecracker must create its own v.sock beside cache-host's sockets;
 // setgid gives new sockets that group without CAP_CHOWN, and the sticky bit

@@ -176,13 +176,9 @@ func newCentralRPC(cfg controllerConfig) (*centralRPC, error) {
 	if err := validateCentralEndpoint(cfg.CentralURL); err != nil {
 		return nil, err
 	}
-	info, err := os.Lstat(cfg.CredentialFile)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-		return nil, errors.New("Central credential must be a private regular file")
-	}
-	data, err := os.ReadFile(cfg.CredentialFile)
+	data, err := readOwnedPrivateFile(cfg.CredentialFile, 4096)
 	if err != nil {
-		return nil, errors.New("cannot read Central credential")
+		return nil, errors.New("Central credential must be a private regular file owned by the controller's user, not a symlink or hard link")
 	}
 	credential := strings.TrimSpace(string(data))
 	if !strings.Contains(credential, ":") || strings.ContainsAny(credential, "\r\n \t") {

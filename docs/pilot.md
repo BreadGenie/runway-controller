@@ -21,7 +21,7 @@ Keep the Runway and Central worker queues and Atlas reconciliation running. Conf
 
 Set `runway_central_url` in the Runway site's config. Create a Central service user per Team and grant Team-wide server view, create and terminate access. Store its key and secret in the Runway Team Connection.
 
-Create a separate API-key user on Runway for the controller and assign it to the pool as `controller_user`. Save its `api_key:api_secret` in a private file outside the checkout with mode `0600`.
+Create a separate API-key user on Runway for the controller and assign it to the pool as `controller_user`. Save its `api_key:api_secret` in a private file outside the checkout with mode `0600`, owned by the account that runs the controller. The controller refuses a symlink, a hard-linked file, group or world permissions, or another owner.
 
 ## Prepare the pool
 
@@ -84,7 +84,7 @@ ssh -N -L 127.0.0.1:8003:127.0.0.1:8000 operator@runway.example.com
 
 Set `"central_url": "http://127.0.0.1:8003"` and, when the backend routes by virtual host, `"central_host": "runway.example.com"` to match the configured site. Never forward to a non-loopback backend port.
 
-The controller uses the same GitHub authentication as the other CLI commands: the current `gh` credential, or `RUNWAY_GITHUB_APP_CLIENT_ID`, `RUNWAY_GITHUB_APP_INSTALLATION_ID`, and `RUNWAY_GITHUB_APP_PRIVATE_KEY_FILE`. GitHub App and Runway credentials remain outside guests. JIT material travels through stdin to the guest and is consumed by its runner wrapper.
+The controller uses the same GitHub authentication as the other CLI commands: the current `gh` credential, or `RUNWAY_GITHUB_APP_CLIENT_ID`, `RUNWAY_GITHUB_APP_INSTALLATION_ID`, and `RUNWAY_GITHUB_APP_PRIVATE_KEY_FILE` (a mode-`0600`, single-link regular file owned by the account running the command; a symlink is refused). GitHub App and Runway credentials remain outside guests. JIT material travels through stdin to the guest and is consumed by its runner wrapper.
 
 ```sh
 ./runway-controller --action controller --config /srv/runway/private/controller.json

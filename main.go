@@ -221,9 +221,11 @@ func authenticatedControllerClient(ctx context.Context, url string, rest **http.
 		if err != nil || id <= 0 || appID == "" || keyFile == "" {
 			return nil, errors.New("provide all three RUNWAY_GITHUB_APP_* variables")
 		}
-		key, err := os.ReadFile(keyFile)
+		// The App key mints installation tokens for the whole pool, so it gets
+		// the same custody checks as every other credential.
+		key, err := readOwnedPrivateFile(keyFile, 16<<10)
 		if err != nil {
-			return nil, errors.New("cannot read GitHub App private key file")
+			return nil, errors.New("GitHub App private key file must be a private regular file owned by this user, not a symlink or hard link")
 		}
 		if rest != nil {
 			client, err := newControllerAppREST(appID, id, key)
