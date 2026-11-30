@@ -85,6 +85,7 @@ GUEST_PATHS = (
     '/etc/runway/cache-allowlist.json',
     '/etc/runway/cache-ca.pem',
     '/etc/systemd/system/runway-cache-relay.service',
+    '/etc/systemd/system/runway-host-key.service',
     '/run/runway',
     '/etc/runway-container-images.json',
     '/etc/runway-frappe-bench.json',
@@ -829,6 +830,32 @@ class SealTests(Harness):
         for name in ('cache.json', 'cache-ca.pem', 'cache-allowlist.json'):
             self.assertFalse(Path(self.root + '/etc/runway/' + name).exists())
         self.assertTrue(Path(self.root + '/opt/runway/bin/cache-relay').exists())
+
+    def test_seal_refuses_an_advertised_host_key_service_that_is_missing(self):
+        """A pinning transport refuses every clone of an image whose service is absent."""
+        self.fresh_guest()
+        with Path(self.root + '/etc/runway-runner-image.txt').open('a') as stream:
+            stream.write('HOST_KEY_VSOCK_PORT=22022\n')
+        result = self.seal()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('runway-host-key', result.stderr)
+        self.touch('/opt/runway/bin/runway-host-key', 'responder')
+        self.touch('/etc/systemd/system/runway-host-key.service', 'unit')
+        result = self.seal()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('systemctl is-enabled --quiet runway-host-key.service', self.calls('systemctl'))
+
+    def test_install_bakes_a_host_key_responder_that_compiles(self):
+        text = (GUEST / 'install-guest-runner.sh').read_text()
+        source = text.split("<<'HOST_KEY'\n", 1)[1].split('\nHOST_KEY\n', 1)[0]
+        compile(source, 'runway-host-key', 'exec')
+        self.assertIn('socket.AF_VSOCK', source)
+        self.assertIn('PORT = 22022', source)
+        self.assertIn("KEY = '/etc/ssh/ssh_host_ed25519_key.pub'", source)
+        self.assertIn('systemctl enable runway-host-key.service', text)
+        self.assertIn("printf 'HOST_KEY_VSOCK_PORT=22022\\n'", text)
+        transport = (Path(__file__).resolve().parent / 'metal-guest-transport.py').read_text()
+        self.assertIn('HOST_KEY_PORT = 22022', transport)
 
     def test_cache_capable_seal_refuses_changed_wrapper(self):
         self.cache_capable_guest()

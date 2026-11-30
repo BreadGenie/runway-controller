@@ -37,7 +37,11 @@ bash seal-runner-image.sh --inside-unregistered-image-builder
 The installer preserves both external node20/node24 executables as `node.real`
 and installs root-owned 0755 cache-node wrappers over `node`. It installs the
 root-owned relay under `/opt/runway/bin/cache-relay` and its 0644 systemd unit,
-disabled and stopped. The image contains no service config, pinned CA or external
+disabled and stopped. It also bakes `runway-host-key.service`, enabled, which
+serves the clone's own SSH host public key on vsock port 22022 so the Metal
+transport can pin it (`--pin-guest-host-key`); the manifest records
+`HOST_KEY_VSOCK_PORT=22022` and sealing refuses an image that advertises the
+service without it. The image contains no service config, pinned CA or external
 allowlist; the relay stays inert until prepare opts in. The manifest
 `/etc/runway-runner-image.txt` records `CACHE_NODE_VERSION` (binary/schema protocol)
 and `CACHE_NODE_SHA256`. Sealing checks both wrappers against that digest and

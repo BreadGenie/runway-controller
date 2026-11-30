@@ -7,10 +7,12 @@ import json
 import os
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -433,6 +435,83 @@ class TransportTests(unittest.TestCase):
                 self.assertEqual(argv[argv.index(option) - 1], '-o', option)
             self.assertNotIn('ForwardAgent=yes', argv)
             self.assertNotIn('IdentitiesOnly=no', argv)
+
+    GUEST_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOq0q3bP6Gx1h0m2l7T0kq2b7x9y8Z1c4v5n6m7k8j9h'
+
+    def vsock_guest(self, directory, reply):
+        """Model Firecracker's host-side vsock: CONNECT <port>, then the guest's bytes."""
+        path = os.path.join(directory, 'vm-123.vsock')
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(path)
+        server.listen(4)
+        seen = []
+
+        def serve():
+            while True:
+                try:
+                    connection, _ = server.accept()
+                except OSError:
+                    return
+                with connection:
+                    seen.append(connection.recv(64))
+                    connection.sendall(reply)
+
+        threading.Thread(target=serve, daemon=True).start()
+        self.addCleanup(server.close)
+        return seen
+
+    def pinned_request(self, directory):
+        request = self.host_request(directory)
+        request.update(pin_host_key=True, vsock_dir=directory,
+                       known_hosts=os.path.join(directory, 'known-vm-123'))
+        return request
+
+    def test_pinned_host_key_comes_from_vsock_before_any_ssh(self):
+        with tempfile.TemporaryDirectory() as directory:
+            seen = self.vsock_guest(directory, b'OK 1073741824\n' + self.GUEST_KEY.encode() + b' root@runway\n')
+            code, _, recorded = self.execute_host(self.pinned_request(directory))
+            self.assertEqual(code, 0)
+            self.assertEqual(seen, [b'CONNECT 22022\n'])
+            known = Path(directory) / 'known-vm-123'
+            self.assertEqual(known.read_text(), '172.16.0.2 ' + self.GUEST_KEY + '\n')
+            for argv in [a for a in recorded if a[0] == 'ssh' and '-O' not in a]:
+                self.assertIn('StrictHostKeyChecking=yes', argv)
+                self.assertIn('HostKeyAlgorithms=ssh-ed25519', argv)
+                self.assertNotIn('StrictHostKeyChecking=accept-new', argv)
+            # The pin is per lease: a later call keeps the file already written rather
+            # than taking whatever the guest reports now.
+            earlier = '172.16.0.2 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5' + 'A' * 48 + '\n'
+            known.write_text(earlier)
+            code, _, _ = self.execute_host(self.pinned_request(directory))
+            self.assertEqual((code, known.read_text()), (0, earlier))
+
+    def test_unproven_guest_identity_fails_before_any_ssh(self):
+        replies = {'no service': None, 'refused port': b'', 'garbage': b'OK 1\nnot a key\n',
+                   'rsa key': b'OK 1\nssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ\n',
+                   'no handshake': b'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOq0q3bP6Gx1h0m2l7T0kq2b7x9y8Z1c4v5n6m7k8j9h\n'}
+        for name, reply in replies.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
+                if reply is not None:
+                    self.vsock_guest(directory, reply)
+                code, _, recorded = self.execute_host(self.pinned_request(directory))
+                self.assertEqual(code, 1)
+                self.assertEqual(recorded, [], 'nothing may reach an unproven guest')
+                self.assertFalse((Path(directory) / 'known-vm-123').exists())
+
+    def test_pinning_is_opt_in_and_main_forwards_it(self):
+        with (patch.object(transport.sys, 'argv', self.arguments('status') + ['--pin-guest-host-key']),
+              patch.object(transport.sys, 'stdout', io.StringIO()),
+              patch.object(transport.subprocess, 'run') as run):
+            run.return_value = subprocess.CompletedProcess([], 0, '{"state":"installed"}')
+            self.assertEqual(transport.main(), 0)
+            payload = json.loads(run.call_args.kwargs['input'])
+            self.assertEqual((payload['pin_host_key'], payload['vsock_dir']), (True, '/run/metal'))
+        with (patch.object(transport.sys, 'argv', self.arguments('status')),
+              patch.object(transport.sys, 'stdout', io.StringIO()),
+              patch.object(transport.subprocess, 'run') as run):
+            run.return_value = subprocess.CompletedProcess([], 0, '{"state":"installed"}')
+            self.assertEqual(transport.main(), 0)
+            self.assertNotIn('pin_host_key', json.loads(run.call_args.kwargs['input']))
 
     def test_guest_command_stays_in_the_root_namespace_and_proxies_into_it(self):
         with tempfile.TemporaryDirectory() as directory:
