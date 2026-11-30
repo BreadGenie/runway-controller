@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 )
@@ -146,7 +145,10 @@ func validateCentralEndpoint(raw string) error {
 
 func loadControllerConfig(path string) (controllerConfig, error) {
 	var cfg controllerConfig
-	data, err := os.ReadFile(path)
+	data, err := readTrustedConfigFile(path, 1<<20)
+	if errors.Is(err, errCacheInvalid) {
+		return cfg, errors.New("controller configuration must be a regular file, not a symlink, owned by this user or root and not group or world writable")
+	}
 	if err != nil {
 		return cfg, errors.New("cannot read controller configuration")
 	}

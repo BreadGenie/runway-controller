@@ -69,7 +69,7 @@ func runController(path string) error {
 			if event == "controller_health" {
 				fields["error"] = ""
 				if err != nil {
-					fields["error"] = err.Error()
+					fields["error"] = redactHealthError(err.Error())
 				}
 			}
 			json.NewEncoder(os.Stderr).Encode(fields)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"sync/atomic"
 	"time"
 
@@ -348,4 +349,30 @@ func holdOwnership(ctx context.Context, renew func(context.Context) error, every
 func sessionUnavailableError(scaleSetID int, pool string, cause error) error {
 	return fmt.Errorf("GitHub session unavailable for scale set %d (pool %s): %w; lease deadlines remain enforced by Central",
 		scaleSetID, pool, cause)
+}
+
+// The health line renders SDK error text, which can carry response bodies, so
+// diagnosis keeps working. No body reachable today holds a credential, but one
+// SDK change could put a token there, so anything credential-shaped is cut out
+// before the line is written, as listen.go does by refusing raw text outright.
+var healthCredentialPatterns = []struct {
+	pattern     *regexp.Regexp
+	replacement string
+}{
+	{regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})`), "[redacted]"},
+	{regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]+`), "[redacted]"},
+	{regexp.MustCompile(`(?i)\b(bearer|token|basic)(\s+)[A-Za-z0-9._~+/=:-]{8,}`), "$1$2[redacted]"},
+	{regexp.MustCompile(`(?i)("[A-Za-z_]*(?:token|secret|password|authorization|jit_?config|credential)[A-Za-z_]*"\s*:\s*)"[^"]*"`), `$1"[redacted]"`},
+}
+
+const healthErrorLimit = 2048
+
+func redactHealthError(text string) string {
+	for _, p := range healthCredentialPatterns {
+		text = p.pattern.ReplaceAllString(text, p.replacement)
+	}
+	if len(text) > healthErrorLimit {
+		text = text[:healthErrorLimit] + "…"
+	}
+	return text
 }

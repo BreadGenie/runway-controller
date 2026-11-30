@@ -152,6 +152,31 @@ func readOwnedFile(path string, private bool, limit int64) ([]byte, error) {
 	return data, nil
 }
 
+// readTrustedConfigFile reads configuration that names commands this process
+// will run: it must be a regular file (not a symlink) that only this user or
+// root could have written. Readable modes stay allowed; config is not secret.
+func readTrustedConfigFile(path string, limit int64) ([]byte, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	metadata, ok := info.Sys().(*syscall.Stat_t)
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 || !ok ||
+		int(metadata.Uid) != os.Geteuid() && metadata.Uid != 0 || info.Size() > limit {
+		return nil, errCacheInvalid
+	}
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil || int64(len(data)) > limit {
+		return nil, errCacheInvalid
+	}
+	return data, nil
+}
+
 // writePrivateFileAtomic publishes data at path as a fresh 0600 file: an
 // exclusive temporary in the same directory, synced, renamed over path (which
 // replaces a symlink rather than writing through it), then the directory is

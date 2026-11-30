@@ -90,6 +90,8 @@ The controller uses the same GitHub authentication as the other CLI commands: th
 ./runway-controller --action controller --config /srv/runway/private/controller.json
 ```
 
+The configuration names `transport_command`, which the controller runs, so it must be a regular file (not a symlink) owned by the controller's account or root, and not group- or world-writable.
+
 Leave `owner_id` unset so each process gets a fresh identity. Only one process owns the pool at a time. Claims are fenced in Central; ownership renews while the process runs. Configure service supervision to restart on failures, allowing the existing owner lease to expire before takeover when necessary.
 
 After `controller_listening`, dispatch a trusted workflow using the dedicated `runs-on` label. Start with the [Docker smoke workflow](../examples/smoke-workflow.yml). Inspect Central's Runner Lease, the GitHub run, controller health output, and collected diagnostics. GitHub remains the authority for job success; a stopped guest service does not prove success.
