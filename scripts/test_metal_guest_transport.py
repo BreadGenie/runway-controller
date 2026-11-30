@@ -258,12 +258,38 @@ class TransportTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(paths.secret.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(paths.marker.stat().st_mode), 0o600)
             self.assertEqual(paths.wrapper.read_text(), payload['wrapper'])
+            self.assertEqual(stat.S_IMODE(paths.wrapper.stat().st_mode), 0o755)
             self.assertEqual(len([c for c in calls if c[0] == 'systemd-run']), 1)
             code, output, calls, _ = self.execute_guest(
                 paths, sudoers, payload, root_owned=owned, results=service)
             self.assertEqual(code, 1)
             self.assertFalse(any(c[0] == 'systemd-run' for c in calls))
             self.assertNotIn('private-jit', output)
+
+    def test_bootstrap_refuses_a_planted_wrapper(self):
+        """The wrapper is created fresh: a file or symlink already there fails closed."""
+        for kind in ('file', 'symlink'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                paths, sudoers, owned = self.guest_paths(directory)
+                victim = Path(directory) / 'victim'
+                victim.write_text('untouched')
+                if kind == 'file':
+                    paths.wrapper.write_text('planted')
+                else:
+                    paths.wrapper.symlink_to(victim)
+                payload = {'action': 'bootstrap', 'runner_name': 'runway-test',
+                           'jit': 'private-jit', 'wrapper': '#!/bin/sh\nexit 0\n'}
+                with patch('os.chown'):
+                    code, _, calls, _ = self.execute_guest(
+                        paths, sudoers, payload, root_owned=owned,
+                        results={SERVICE_REPORT: (0, RUNNING_REPORT)})
+                self.assertEqual(code, 1)
+                self.assertFalse(any(c[0] == 'systemd-run' for c in calls))
+                self.assertEqual(victim.read_text(), 'untouched')
+                if kind == 'file':
+                    self.assertEqual(paths.wrapper.read_text(), 'planted')
+                else:
+                    self.assertTrue(paths.wrapper.is_symlink())
 
     def host_request(self, directory, action='prepare', port=5000):
         return {'action': action, 'vm_id': 'vm-123', 'key_file': '/keys/admin',
