@@ -203,7 +203,7 @@ forwarded headers. The layout is `fdaa | region (16) | tenant (32) |
 padding (48) | VM (16)`. The service refuses other prefixes, other regions,
 IPv4 and tenant zero. The Runway site must return the same address, tenant
 and region, with an unexpired lease and verified job evidence matching the
-guest context. Renewal rechecks the same lease and job. Cache requests reconfirm the lease with the Runway site every 30 seconds: a different or ended lease for the address revokes the session at once (so a reused address never inherits the old job's grant), and a site error is tolerated for one more interval before requests are refused. Setup shares a
+guest context. Renewal rechecks the same lease and job. Cache requests reconfirm the lease with the Runway site every 30 seconds: a different, ended or missing (404) lease for the address revokes the session at once (so a reused address never inherits the old job's grant), and a site error is retried once per interval and tolerated for one more interval before requests are refused. Setup shares a
 2.5-second deadline. Each lease permits one enabled setup. The service keeps
 bounded nonce and session state until lease expiry or process restart.
 
@@ -259,7 +259,7 @@ journal gets a new id and never reads or adopts older objects. Startup needs no
 reset or tenant enumeration. All Teams share one 256-entry index. A Team holds at most 128
 entries and evicts its own least recently used entry past that; under a full
 index or byte pressure, eviction takes from the Team holding the most entries
-or bytes first, so no Team can starve or evict the others. Enabling a pool in Runway is sufficient; no team
+or bytes first, so no Team can starve or evict the others. A reservation hides nothing unless it can get both its slot and its bytes. Enabling a pool in Runway is sufficient; no team
 registry or service configuration change is needed.
 
 On bucket use, background maintenance writes a secret-free timestamp marker at

@@ -63,3 +63,26 @@ func TestByteEvictionTakesFromTheLargestTenantFirst(t *testing.T) {
 		t.Fatal("newest large-Team entry missing", status)
 	}
 }
+
+// A reservation that cannot get its bytes must not evict anything for its slot:
+// a refused request leaves every entry it would have displaced in place.
+func TestRefusedReservationEvictsNothing(t *testing.T) {
+	_, one := teamGarage(t)
+	service := storetest.Start(t, func(c *store.Config) {
+		c.Buckets = buckets{1: one}
+		c.MaxArchiveBytes = 4096
+	})
+	team := teamGrant(t, service, 1)
+	if status, _ := service.Reserve(t, team, "held", 3000); status != 201 {
+		t.Fatal("reserve held", status) // unpublished, so its bytes cannot be evicted
+	}
+	for i := 0; i < 127; i++ { // the Team is now at its 128-entry share
+		service.Save(t, team, "tiny-"+strconv.Itoa(i), "x")
+	}
+	if status, _ := service.Reserve(t, team, "big", 2000); status != 409 {
+		t.Fatal("a reservation that cannot fit was accepted", status)
+	}
+	if status, _ := service.Lookup(t, team, "tiny-0"); status != 200 {
+		t.Fatal("a refused reservation evicted an entry for its slot", status)
+	}
+}

@@ -370,48 +370,58 @@ func entryTenant(e *entry) int64 {
 	return tenant
 }
 
+// eviction is the set of entries a reservation plans to hide. Nothing is hidden
+// until both the byte and the slot plans succeed, so a refused reservation
+// leaves the index as it found it.
+type eviction map[*entry]bool
+
+// gone reports whether e is hidden or planned to be.
+func (plan eviction) gone(e *entry) bool {
+	return e.hidden || plan[e]
+}
+
 // evictable reports whether an entry may be hidden to make room.
-func (s *Server) evictable(e *entry) bool {
-	return !e.hidden && e.published && e.pins == 0 && !s.hasReaders(e.id)
+func (s *Server) evictable(e *entry, plan eviction) bool {
+	return !plan.gone(e) && e.published && e.pins == 0 && !s.hasReaders(e.id)
 }
 
 // victim picks the next entry to hide among the candidates: one from the
 // tenant with the largest visible share (by weight), least recently used
 // within it. With one tenant this is plain LRU; with several, a tenant under
 // pressure evicts its own entries before anyone else's once it is the largest.
-func (s *Server) victim(candidate func(*entry) bool, weight func(*entry) int64) *entry {
+func (s *Server) victim(plan eviction, candidate func(*entry) bool, weight func(*entry) int64) *entry {
 	share := map[int64]int64{}
 	for _, e := range s.entries {
-		if !e.hidden {
+		if !plan.gone(e) {
 			share[entryTenant(e)] += weight(e)
 		}
 	}
 	var best *entry
 	for _, e := range s.entries {
-		if !s.evictable(e) || !candidate(e) {
+		if !s.evictable(e, plan) || !candidate(e) {
 			continue
 		}
 		if best == nil {
 			best = e
 			continue
 		}
-		es, bs := share[entryTenant(e)], share[entryTenant(best)]
-		if es > bs || es == bs && (e.accessed.Before(best.accessed) || e.accessed.Equal(best.accessed) && e.id < best.id) {
+		candidateShare, bestShare := share[entryTenant(e)], share[entryTenant(best)]
+		if candidateShare > bestShare || candidateShare == bestShare && (e.accessed.Before(best.accessed) || e.accessed.Equal(best.accessed) && e.id < best.id) {
 			best = e
 		}
 	}
 	return best
 }
 
-// evict hides published entries until size fits: from the same repository
-// under its quota, otherwise from the largest tenant first. It reports whether
-// the space is free now (true) or after a sweep (false).
-func (s *Server) evict(repository string, size int64) (fits, possible bool) {
+// evict plans hiding published entries until size fits: from the same
+// repository under its quota, otherwise from the largest tenant first. It
+// reports whether the space is free now (true) or after a sweep (false).
+func (s *Server) evict(plan eviction, repository string, size int64) (fits, possible bool) {
 	for {
 		repo, total := s.usage(repository)
 		var visibleRepo, visibleTotal int64
 		for _, e := range s.entries {
-			if !e.hidden {
+			if !plan.gone(e) {
 				visibleTotal += e.size
 				if e.repository == repository {
 					visibleRepo += e.size
@@ -425,19 +435,19 @@ func (s *Server) evict(repository string, size int64) (fits, possible bool) {
 			return false, true
 		}
 		repoBound := visibleRepo+size > s.config.QuotaBytes
-		oldest := s.victim(func(e *entry) bool { return !repoBound || e.repository == repository },
+		oldest := s.victim(plan, func(e *entry) bool { return !repoBound || e.repository == repository },
 			func(e *entry) int64 { return e.size })
 		if oldest == nil {
 			return false, false
 		}
-		s.hide(oldest)
+		plan[oldest] = true
 	}
 }
 
-// evictSlot frees an index slot for tenant: hidden entries hold theirs until
-// the sweeper deletes them. A managed tenant at its cap evicts its own oldest
-// entry; a full index evicts from the tenant holding the most entries.
-func (s *Server) evictSlot(tenant int64) (free, possible bool) {
+// evictSlot plans freeing an index slot for tenant: hidden entries hold theirs
+// until the sweeper deletes them. A managed tenant at its cap evicts its own
+// oldest entry; a full index evicts from the tenant holding the most entries.
+func (s *Server) evictSlot(plan eviction, tenant int64) (free, possible bool) {
 	limit := maxEntries
 	if tenant != 0 {
 		limit = maxTenantEntries
@@ -450,7 +460,7 @@ func (s *Server) evictSlot(tenant int64) (free, possible bool) {
 			if mine {
 				own++
 			}
-			if !e.hidden {
+			if !plan.gone(e) {
 				visible++
 				if mine {
 					ownVisible++
@@ -464,12 +474,12 @@ func (s *Server) evictSlot(tenant int64) (free, possible bool) {
 			return false, true
 		}
 		ownBound := ownVisible >= limit
-		e := s.victim(func(e *entry) bool { return !ownBound || entryTenant(e) == tenant },
+		e := s.victim(plan, func(e *entry) bool { return !ownBound || entryTenant(e) == tenant },
 			func(*entry) int64 { return 1 })
 		if e == nil {
 			return false, false
 		}
-		s.hide(e)
+		plan[e] = true
 	}
 }
 
@@ -500,8 +510,14 @@ func (s *Server) reserve(w http.ResponseWriter, r *http.Request, scope Scope) {
 			}
 		}
 		tenant, _ := repositoryTenant(scope.Repository)
-		slot, slotPossible := s.evictSlot(tenant)
-		fits, possible := s.evict(scope.Repository, input.Size)
+		plan := eviction{}
+		fits, possible := s.evict(plan, scope.Repository, input.Size)
+		slot, slotPossible := s.evictSlot(plan, tenant)
+		if possible && slotPossible {
+			for e := range plan {
+				s.hide(e)
+			}
+		}
 		if fits && slot {
 			s.reserveLocked(w, r, scope, input.Key, input.Version, input.Size)
 			s.mu.Unlock()
