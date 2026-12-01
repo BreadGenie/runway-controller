@@ -168,7 +168,7 @@ func exchangeCacheCredential(ctx context.Context, c cacheServiceConfig, client *
 		return err
 	}
 	// The CLI runs as root, so these are root-owned private single-link files,
-	// as readProtectedCacheFile requires; a symlink or loose mode is refused.
+	// as readOwnedFile requires; a symlink or loose mode is refused.
 	current, err := readOwnedFile(path, true, 4096)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
