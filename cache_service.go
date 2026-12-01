@@ -161,13 +161,15 @@ type cacheServiceSession struct {
 	authenticate func() (cacheGuestBinding, string)
 	checkMu      sync.Mutex
 	checked      time.Time // last time Central confirmed this lease for the address
+	tried        time.Time // last time Central was asked, so failures retry once per interval
 }
 
 // The translate path is authorized by mesh source address, so the lease behind a
 // session is reconfirmed with Central at this interval: an address handed to a
 // new VM before the old deadline must not inherit the old job's grant. A Central
 // error is tolerated for one more interval so a blip does not cut running jobs
-// off their cache; a different or ended lease revokes the session at once.
+// off their cache, and is retried once per interval rather than per request; a
+// different, ended or missing lease revokes the session at once.
 const (
 	cacheServiceLeaseRecheck = 30 * time.Second
 	cacheServiceLeaseGrace   = 2 * cacheServiceLeaseRecheck
@@ -182,14 +184,19 @@ func (s *cacheService) confirmLease(ctx context.Context, host *cacheServiceSessi
 	if time.Since(host.checked) < cacheServiceLeaseRecheck {
 		return ""
 	}
-	current, err := s.central.lease(ctx, address)
-	if err != nil {
+	var current cacheServiceLease
+	err := errCacheLeaseUnchecked
+	if time.Since(host.tried) >= cacheServiceLeaseRecheck {
+		host.tried = time.Now()
+		current, err = s.central.lease(ctx, address)
+	}
+	if err != nil && !errors.Is(err, errCacheCentralNotFound) {
 		if time.Since(host.checked) < cacheServiceLeaseGrace {
 			return ""
 		}
 		return "lease_unconfirmed"
 	}
-	if !cacheSameLease(current, host.lease) || !s.liveLease(current, address, tenant) {
+	if err != nil || !cacheSameLease(current, host.lease) || !s.liveLease(current, address, tenant) {
 		host.session.close()
 		s.template.log(map[string]any{"event": "lease_revoked", "lease": host.leaseID, "tenant_id": tenant})
 		return "lease_changed"
@@ -281,7 +288,7 @@ func (s *cacheService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		config.nonceLimit, config.bindTickets = 4096, true
 		config.translationError = func() { s.translatorErrors.Add(1) }
 		config.authority = &cacheServiceAuthority{regionID: s.config.RegionID, central: s.central, address: address, lease: lease}
-		host = &cacheServiceSession{leaseID: lease.Lease, lease: lease, checked: time.Now(), session: newCacheSession(s.ctx, config), authenticate: func() (cacheGuestBinding, string) {
+		host = &cacheServiceSession{leaseID: lease.Lease, lease: lease, checked: time.Now(), tried: time.Now(), session: newCacheSession(s.ctx, config), authenticate: func() (cacheGuestBinding, string) {
 			if !time.Now().Before(binding.ExpiresAt) {
 				return binding, "binding_expired"
 			}

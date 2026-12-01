@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/netip"
@@ -45,6 +47,14 @@ type cacheServiceLease struct {
 	Deadline      time.Time        `json:"deadline"`
 }
 
+var (
+	// errCacheCentralNotFound is Central's answer that no live lease holds the
+	// address: an ended lease, not an outage. It still reads as errCacheJobNotFound.
+	errCacheCentralNotFound = fmt.Errorf("%w: Central reports no live lease", errCacheJobNotFound)
+	// errCacheLeaseUnchecked stands in for a failed lookup until the next retry.
+	errCacheLeaseUnchecked = errors.New("lease lookup deferred to the next recheck")
+)
+
 type cacheCentral interface {
 	lease(context.Context, netip.Addr) (cacheServiceLease, error)
 }
@@ -77,6 +87,9 @@ func (central cacheCentralHTTPS) read(ctx context.Context, method string, query 
 		return nil, grant.ErrInvalid
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusNotFound {
+		return nil, errCacheCentralNotFound
+	}
 	if response.StatusCode != http.StatusOK {
 		return nil, errCacheJobNotFound
 	}

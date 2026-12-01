@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -322,10 +323,20 @@ func serviceAuthorityFixture(t *testing.T, s *cacheService) (*cacheServiceAuthor
 	return &cacheServiceAuthority{regionID: s.config.RegionID, central: s.central, address: address, lease: lease}, binding
 }
 
-type failingCacheCentral struct{}
+type failingCacheCentral struct{ calls *atomic.Int32 }
 
-func (failingCacheCentral) lease(context.Context, netip.Addr) (cacheServiceLease, error) {
+func (c failingCacheCentral) lease(context.Context, netip.Addr) (cacheServiceLease, error) {
+	if c.calls != nil {
+		c.calls.Add(1)
+	}
 	return cacheServiceLease{}, errCacheJobNotFound
+}
+
+// missingCacheCentral is Central answering 404: no live lease holds the address.
+type missingCacheCentral struct{}
+
+func (missingCacheCentral) lease(context.Context, netip.Addr) (cacheServiceLease, error) {
+	return cacheServiceLease{}, errCacheCentralNotFound
 }
 
 // Translate is authorized by source address, so a session whose lease Central
@@ -350,6 +361,7 @@ func TestCacheServiceTranslateRechecksTheLease(t *testing.T) {
 	stale := func(host *cacheServiceSession, age time.Duration) {
 		host.checkMu.Lock()
 		host.checked = time.Now().Add(-age)
+		host.tried = host.checked
 		host.checkMu.Unlock()
 	}
 
@@ -388,12 +400,29 @@ func TestCacheServiceTranslateRechecksTheLease(t *testing.T) {
 			}
 		})
 	}
+	t.Run("a lease Central no longer has revokes at once", func(t *testing.T) {
+		s, host, _ := enabled(t)
+		s.central = missingCacheCentral{}
+		stale(host, cacheServiceLeaseRecheck+time.Second)
+		if code := translate(s); code != http.StatusForbidden {
+			t.Fatal("served a lease Central reports missing", code)
+		}
+		if !host.session.done() {
+			t.Fatal("session not revoked")
+		}
+	})
 	t.Run("Central error has a bounded grace", func(t *testing.T) {
 		s, host, _ := enabled(t)
-		s.central = failingCacheCentral{}
+		calls := &atomic.Int32{}
+		s.central = failingCacheCentral{calls}
 		stale(host, cacheServiceLeaseRecheck+time.Second)
-		if code := translate(s); code != 204 {
-			t.Fatal("a Central blip cut off the cache", code)
+		for range 3 {
+			if code := translate(s); code != 204 {
+				t.Fatal("a Central blip cut off the cache", code)
+			}
+		}
+		if n := calls.Load(); n != 1 {
+			t.Fatalf("a failing Central was asked %d times inside one interval", n)
 		}
 		stale(host, cacheServiceLeaseGrace+time.Second)
 		if code := translate(s); code != http.StatusForbidden {
