@@ -99,8 +99,57 @@ done
 install -d -o root -g root -m 0755 /opt/runway/bin /etc/runway
 install -o root -g root -m 0755 "$cache_assets/cache-relay" /opt/runway/bin/cache-relay
 install -o root -g root -m 0644 "$cache_assets/runway-cache-relay.service" /etc/systemd/system/runway-cache-relay.service
+# Publish this guest's own SSH host public key to the Metal host over vsock, which
+# only Metal and this kernel can reach. The transport's --pin-guest-host-key pins it
+# before its first SSH connection, so whoever answers 172.16.0.2 on the bridge cannot
+# impersonate a fresh clone. The key is read per connection: it is regenerated on
+# each clone's first boot, after sealing deleted the builder's.
+cat > /opt/runway/bin/runway-host-key <<'HOST_KEY'
+import socket
+
+PORT = 22022
+KEY = '/etc/ssh/ssh_host_ed25519_key.pub'
+
+server = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+server.bind((socket.VMADDR_CID_ANY, PORT))
+server.listen(8)
+while True:
+    connection, _ = server.accept()
+    with connection:
+        connection.settimeout(2)
+        try:
+            with open(KEY, 'rb') as stream:
+                connection.sendall(stream.read(4096))
+        except OSError:
+            pass
+HOST_KEY
+chown root:root /opt/runway/bin/runway-host-key
+chmod 0644 /opt/runway/bin/runway-host-key
+cat > /etc/systemd/system/runway-host-key.service <<'UNIT'
+[Unit]
+Description=Publish the SSH host public key to the Metal host over vsock
+After=ssh.service
+
+[Service]
+ExecStart=/usr/bin/python3 -I /opt/runway/bin/runway-host-key
+Restart=always
+RestartSec=2
+DynamicUser=yes
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_VSOCK
+MemoryMax=32M
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+chmod 0644 /etc/systemd/system/runway-host-key.service
 systemctl daemon-reload
 systemctl disable --now runway-cache-relay.service
+systemctl enable runway-host-key.service
 # No mode, CA or allowlist is baked: prepare configures a fresh clone.
 systemctl reset-failed docker
 systemctl enable --now docker
@@ -108,6 +157,7 @@ systemctl enable --now docker
 {
   printf 'OS=%s\nRUNNER_VERSION=%s\nRUNNER_SHA256=%s\n' "$PRETTY_NAME" "$runner_version" "$runner_sha256"
   printf 'CACHE_NODE_VERSION=%s\nCACHE_NODE_SHA256=%s\n' "$cache_node_version" "$cache_node_sha256"
+  printf 'HOST_KEY_VSOCK_PORT=22022\n'
   dpkg-query --show --showformat='${binary:Package}=${Version}\n' ca-certificates curl git python3 docker.io
 } > /etc/runway-runner-image.txt
 chmod 0644 /etc/runway-runner-image.txt

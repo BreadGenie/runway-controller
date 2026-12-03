@@ -299,6 +299,14 @@ if grep -qs '^CACHE_NODE_VERSION=' /etc/runway-runner-image.txt; then
     echo 'Missing baked cache relay or unit.' >&2; exit 1;
   }
 fi
+# An image that advertises the host-key service must start it on every clone, or a
+# transport that pins host keys would refuse every lease from this image.
+if grep -qs '^HOST_KEY_VSOCK_PORT=' /etc/runway-runner-image.txt; then
+  [[ -f /opt/runway/bin/runway-host-key && -f /etc/systemd/system/runway-host-key.service ]] &&
+    systemctl is-enabled --quiet runway-host-key.service || {
+    echo 'Missing or disabled runway-host-key service.' >&2; exit 1;
+  }
+fi
 
 # Docker client configuration is removed on both paths, alongside the SSH host keys
 # below: anything a job or the bake wrote there is not image content. On the

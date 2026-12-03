@@ -85,6 +85,7 @@ GUEST_PATHS = (
     '/etc/runway/cache-allowlist.json',
     '/etc/runway/cache-ca.pem',
     '/etc/systemd/system/runway-cache-relay.service',
+    '/etc/systemd/system/runway-host-key.service',
     '/run/runway',
     '/etc/runway-container-images.json',
     '/etc/runway-frappe-bench.json',
@@ -830,6 +831,32 @@ class SealTests(Harness):
             self.assertFalse(Path(self.root + '/etc/runway/' + name).exists())
         self.assertTrue(Path(self.root + '/opt/runway/bin/cache-relay').exists())
 
+    def test_seal_refuses_an_advertised_host_key_service_that_is_missing(self):
+        """A pinning transport refuses every clone of an image whose service is absent."""
+        self.fresh_guest()
+        with Path(self.root + '/etc/runway-runner-image.txt').open('a') as stream:
+            stream.write('HOST_KEY_VSOCK_PORT=22022\n')
+        result = self.seal()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('runway-host-key', result.stderr)
+        self.touch('/opt/runway/bin/runway-host-key', 'responder')
+        self.touch('/etc/systemd/system/runway-host-key.service', 'unit')
+        result = self.seal()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('systemctl is-enabled --quiet runway-host-key.service', self.calls('systemctl'))
+
+    def test_install_bakes_a_host_key_responder_that_compiles(self):
+        text = (GUEST / 'install-guest-runner.sh').read_text()
+        source = text.split("<<'HOST_KEY'\n", 1)[1].split('\nHOST_KEY\n', 1)[0]
+        compile(source, 'runway-host-key', 'exec')
+        self.assertIn('socket.AF_VSOCK', source)
+        self.assertIn('PORT = 22022', source)
+        self.assertIn("KEY = '/etc/ssh/ssh_host_ed25519_key.pub'", source)
+        self.assertIn('systemctl enable runway-host-key.service', text)
+        self.assertIn("printf 'HOST_KEY_VSOCK_PORT=22022\\n'", text)
+        transport = (Path(__file__).resolve().parent / 'metal-guest-transport.py').read_text()
+        self.assertIn('HOST_KEY_PORT = 22022', transport)
+
     def test_cache_capable_seal_refuses_changed_wrapper(self):
         self.cache_capable_guest()
         self.touch('/home/runner/actions-runner/externals/node24/bin/node', '#!/bin/sh\nexit 1\n')
@@ -1421,6 +1448,47 @@ esac
         first_apt = text.index('apt-get update')
         self.assertLess(repair, first_apt,
                         'the repair has to happen before apt can fail on it')
+
+    def test_the_profile_runs_the_mariadb_setup_script_only_after_its_pin_matches(self):
+        """The vendor script runs as root in every image, so it is pinned like the archives.
+
+        It is downloaded to a file, checked against its digest, and only then run. Piping
+        it straight into bash would run whatever the mirror served that day.
+        """
+        text = (GUEST / 'prepare-frappe-image.sh').read_text()
+        self.assertNotRegex(text, r'\|\s*bash\b', 'nothing fetched is piped into a shell')
+        self.assertRegex(text, r'readonly mariadb_repo_setup_sha256=[0-9a-f]{64}\n')
+        check = text.index('"$mariadb_repo_setup_sha256" "$mariadb_repo_setup" | sha256sum --check')
+        run = text.index('bash "$mariadb_repo_setup"')
+        self.assertLess(text.index('--output "$mariadb_repo_setup"'), check)
+        self.assertLess(check, run, 'the script runs only after it matches')
+        guard = text[check:run]
+        self.assertIn('exit 1', guard, 'a mismatch stops the build')
+        self.assertIn("printf 'MARIADB_REPO_SETUP_SHA256=%s\\n'", text)
+
+    def test_the_mariadb_pin_check_fails_closed_on_a_changed_script(self):
+        """Run the recipe's own check against a tampered and a missing script."""
+        text = (GUEST / 'prepare-frappe-image.sh').read_text()
+        pin = re.search(r'readonly mariadb_repo_setup_sha256=([0-9a-f]{64})', text).group(1)
+        start = text.index('if ! printf \'%s  %s\\n\' "$mariadb_repo_setup_sha256"')
+        end = text.index('\nfi\n', start) + len('\nfi\n')
+        check = text[start:end]
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / 'mariadb_repo_setup'
+            cases = (('tampered', b'echo owned\n'), ('missing', None))
+            for name, content in cases:
+                with self.subTest(case=name):
+                    if content is None:
+                        script.unlink(missing_ok=True)
+                    else:
+                        script.write_bytes(content)
+                    result = subprocess.run(
+                        ['bash', '-c', f'set -euo pipefail\nmariadb_repo_setup_sha256={pin}\n'
+                         f'mariadb_repo_setup={script}\n{check}echo ran\n'],
+                        capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertNotIn('ran', result.stdout)
+                    self.assertIn('does not match its pinned sha256', result.stderr)
 
     def test_the_profile_does_not_build_under_an_upgrade(self):
         """unattended-upgrades holds the dpkg lock on every boot, so the first apt fails.

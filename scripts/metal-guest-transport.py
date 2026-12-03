@@ -17,7 +17,7 @@ GUEST_PROGRAM = (Path(__file__).resolve().parents[1] / 'guest/guest_agent.py').r
 
 
 HOST_PROGRAM = r'''
-import json, os, re, shlex, shutil, stat, subprocess, sys, time
+import json, os, re, shlex, shutil, socket, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 GUEST_PROBE = """
 import json, sys, urllib.request
@@ -40,11 +40,79 @@ guest = 'root@172.16.0.2'
 # to the client process, so a client running inside the namespace would hand the guest's
 # 127.0.0.1 to that namespace's loopback instead of the host's, and the mirror would be
 # unreachable while every check reported success. ProxyCommand keeps the client out here.
+HOST_KEY_PORT = 22022
+HOST_KEY = re.compile(r'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{48}')
+def guest_host_key():
+    """Read the guest's own host public key over Firecracker's host-only vsock.
+
+    Only this Metal host and the guest's kernel can reach the VM's vsock socket, so the
+    key cannot come from whatever answers 172.16.0.2 on the bridge. The baked image's
+    runway-host-key service answers on HOST_KEY_PORT.
+    """
+    path = os.path.join(payload['vsock_dir'], payload['vm_id'] + '.vsock')
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(5)
+            connection.connect(path)
+            connection.sendall(b'CONNECT %d\n' % HOST_KEY_PORT)
+            data = b''
+            while len(data) <= 8192:
+                chunk = connection.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+    except OSError:
+        return None
+    head, _, body = data.partition(b'\n')
+    if not head.startswith(b'OK '):
+        return None
+    key = ' '.join(body.decode('ascii', 'replace').split()[:2])
+    return key if HOST_KEY.fullmatch(key) else None
+def pin_host_key():
+    """Write this VM's known-hosts file from the vsock key before any SSH connection.
+
+    The file is per VM. Once written it is the pin for the rest of the lease, so a key
+    the guest later reports differently cannot replace it; an existing file is kept.
+    """
+    known = payload['known_hosts']
+    try:
+        entry = os.lstat(known)
+        return stat.S_ISREG(entry.st_mode) and entry.st_size > 0
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    key = guest_host_key()
+    if key is None:
+        return False
+    directory = os.path.dirname(known)
+    handle, staged = tempfile.mkstemp(dir=directory, prefix='.known-hosts-')
+    try:
+        with os.fdopen(handle, 'w') as stream:
+            stream.write('172.16.0.2 ' + key + '\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(staged, known)  # never replaces a pin another call wrote first
+    except FileExistsError:
+        pass
+    except OSError:
+        return False
+    finally:
+        os.unlink(staged)
+    return True
+pinned = payload.get('pin_host_key') is True
+if pinned and not pin_host_key():
+    # Nothing is sent to a guest whose identity is unproven; the controller retries.
+    sys.exit(1)
 def options(durable=False):
     common = ['-o', 'BatchMode=yes', '-o', 'ForwardAgent=no', '-o', 'IdentitiesOnly=yes',
-              '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10',
+              '-o', 'ConnectTimeout=10',
               '-o', 'UserKnownHostsFile=' + payload['known_hosts'],
               '-i', payload['key_file']]
+    if pinned:
+        common += ['-o', 'StrictHostKeyChecking=yes', '-o', 'HostKeyAlgorithms=ssh-ed25519']
+    else:
+        common += ['-o', 'StrictHostKeyChecking=accept-new']
     if port:
         common += ['-o', 'ProxyCommand=' + shlex.join(
             ['ip', 'netns', 'exec', namespace, 'socat', '-', 'TCP:172.16.0.2:22'])]
@@ -229,6 +297,13 @@ def main() -> int:
     # reserve: one measured variable at a time, and this flag is exclusive with the cache.
     parser.add_argument('--workspace-tmpfs-mib', type=int,
                         help="Back a fresh guest's job workspace with this many MiB of RAM")
+    # Pin the guest's SSH host key from the image's vsock service instead of trusting
+    # whatever answers first (accept-new). Requires an image built with the
+    # runway-host-key service; an older image fails preparation closed.
+    parser.add_argument('--pin-guest-host-key', action='store_true',
+                        help="Verify the guest's SSH host key over the VM's vsock before connecting")
+    parser.add_argument('--guest-vsock-dir', default='/run/metal',
+                        help='Directory of the per-VM Firecracker vsock sockets on Metal')
     parser.add_argument('--vm-id', required=True)
     parser.add_argument('--runner-name', required=True)
     parser.add_argument('--deadline', help='Absolute RFC3339 deadline for bootstrap')
@@ -247,6 +322,8 @@ def main() -> int:
         parser.error('Expected an SSH host, optionally prefixed with a user')
     if any(not value.startswith('/') or '\n' in value for value in (args.key_file, args.known_hosts)):
         parser.error('Host key and known-hosts paths must be absolute')
+    if not args.guest_vsock_dir.startswith('/') or '\n' in args.guest_vsock_dir:
+        parser.error('The guest vsock directory must be absolute')
     if args.action == 'collect' and not args.diagnostics_dir:
         parser.error('collect requires --diagnostics-dir')
     if args.registry_mirror_port is not None and not 1024 <= args.registry_mirror_port <= 65535:
@@ -277,6 +354,8 @@ def main() -> int:
                    prefer_tsc_clocksource=args.prefer_guest_tsc,
                    kernel_publish=args.kernel_published_ports,
                    guest_program=GUEST_PROGRAM)
+    if args.pin_guest_host_key:
+        payload.update(pin_host_key=True, vsock_dir=args.guest_vsock_dir)
     if args.regional_cache and args.action == 'prepare':
         repo = Path(__file__).resolve().parents[1]
         sources = {'ca': args.regional_cache_ca,

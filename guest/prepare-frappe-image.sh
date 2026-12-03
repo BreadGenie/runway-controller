@@ -53,6 +53,10 @@ fi
 # Frappe itself, bench, Python wheels, and node modules are the job's work.
 readonly mariadb_server_version=mariadb-11.8.5
 readonly mariadb_repo_setup_url=https://r.mariadb.com/downloads/mariadb_repo_setup
+# The vendor republishes the setup script in place at this URL, so the pin is the
+# script's own content (its version="2026-09-15" header). A changed script fails
+# the build until someone reads the new one and moves this pin on purpose.
+readonly mariadb_repo_setup_sha256=b54c87edfe81b9837ef44a4a4f39383dd8df32776e6a18c0743a5d3ece044ac3
 readonly postgres_keyring=/usr/share/keyrings/pgdg.gpg
 readonly postgres_key_url=https://www.postgresql.org/media/keys/ACCC4CF8.asc
 readonly postgres_suite=${VERSION_CODENAME}-pgdg
@@ -142,10 +146,19 @@ apt-get install -y --no-install-recommends \
   build-essential pkg-config libpq-dev libcups2-dev redis-server \
   ca-certificates curl wget gnupg lsb-release xz-utils
 
-# The vendor's own setup script is what the workflow runs. It is fetched live and
-# installs MariaDB's own signing key; this recipe does not pin or verify it.
+# The vendor's own setup script is what the workflow runs, and it installs
+# MariaDB's signing key as root. It runs only after its content matches the pin,
+# so a compromised mirror cannot put its own code into every clone of the image.
+mariadb_repo_setup=$staging/mariadb_repo_setup
 curl --fail --location --retry 3 --connect-timeout 20 --max-time 600 --silent --show-error \
-  "$mariadb_repo_setup_url" | bash -s -- --mariadb-server-version="$mariadb_server_version" --skip-maxscale
+  --output "$mariadb_repo_setup" "$mariadb_repo_setup_url"
+if ! printf '%s  %s\n' "$mariadb_repo_setup_sha256" "$mariadb_repo_setup" | sha256sum --check --status; then
+  echo "The MariaDB repository setup script does not match its pinned sha256 $mariadb_repo_setup_sha256." >&2
+  echo 'Read the new script, then update mariadb_repo_setup_sha256 in this recipe.' >&2
+  exit 1
+fi
+bash "$mariadb_repo_setup" --mariadb-server-version="$mariadb_server_version" --skip-maxscale
+rm -- "$mariadb_repo_setup"
 apt-get update
 
 # The workflow removes Ubuntu's MySQL metapackages and its PostgreSQL 16 client
@@ -400,6 +413,7 @@ profile_section=$(mktemp /var/tmp/runway-frappe-profile.XXXXXX)
   printf 'APT_ASSUME_YES_CONFIG=/etc/apt/apt.conf.d/99runway-ci\n'
   printf 'MARIADB_SERVER_VERSION=%s\n' "$mariadb_server_version"
   printf 'MARIADB_REPO_SETUP=%s\n' "$mariadb_repo_setup_url"
+  printf 'MARIADB_REPO_SETUP_SHA256=%s\n' "$mariadb_repo_setup_sha256"
   printf 'POSTGRES_CLIENT_SUITE=%s\n' "$postgres_suite"
   printf 'POSTGRES_KEYRING=%s\n' "$postgres_keyring"
   printf 'WKHTMLTOX_VERSION=%s\n' "$wkhtmltox_version"

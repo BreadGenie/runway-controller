@@ -68,22 +68,22 @@ func prepareCacheService(path string, check bool) error {
 	return releaseReplace(local("/etc/runway/cache-data.json"), data)
 }
 
+// releaseReplace never writes through an existing file or symlink: the current
+// file must be a single-link file this process owns, and both it and its
+// .previous copy are published as fresh synced files renamed into place.
 func releaseReplace(path string, data []byte) error {
-	old, err := os.ReadFile(path)
+	old, err := readOwnedFile(path, false, 1<<20)
 	if err == nil && string(old) == string(data) {
 		return nil
 	}
 	if err == nil {
-		if err = os.WriteFile(path+".previous", old, 0600); err != nil {
+		if err = writePrivateFileAtomic(path+".previous", old); err != nil {
 			return err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err = os.WriteFile(path+".new", data, 0600); err != nil {
-		return err
-	}
-	return os.Rename(path+".new", path)
+	return writePrivateFileAtomic(path, data)
 }
 
 func prepareCacheServiceTLS(c cacheServiceConfig, local func(string) string, domain string) error {

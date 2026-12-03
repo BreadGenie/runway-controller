@@ -346,6 +346,61 @@ func TestCentralCredentialRejectsReadableFilesAndSymlinks(t *testing.T) {
 	if _, err := newCentralRPC(controllerConfig{CentralURL: "https://central.example.com", CredentialFile: link}); err == nil {
 		t.Fatal("accepted credential symlink")
 	}
+	if _, err := newCentralRPC(controllerConfig{CentralURL: "https://central.example.com", CredentialFile: path}); err != nil {
+		t.Fatalf("refused a private credential: %v", err)
+	}
+	hard := filepath.Join(dir, "hard")
+	if err := os.Link(path, hard); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newCentralRPC(controllerConfig{CentralURL: "https://central.example.com", CredentialFile: path}); err == nil {
+		t.Fatal("accepted a multiply linked credential")
+	}
+}
+
+func TestOwnedPrivateFileRefusesUnsafeCustody(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, mode os.FileMode) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("key:secret"), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	private := write("private", 0600)
+	if data, err := readOwnedPrivateFile(private, 4096); err != nil || string(data) != "key:secret" {
+		t.Fatalf("private file refused: %q %v", data, err)
+	}
+	if _, err := readOwnedPrivateFile(private, 4); err == nil {
+		t.Fatal("accepted a file over the limit")
+	}
+	for _, mode := range []os.FileMode{0640, 0604, 0660} {
+		if _, err := readOwnedPrivateFile(write("mode-"+mode.String(), mode), 4096); err == nil {
+			t.Fatalf("accepted mode %v", mode)
+		}
+	}
+	link := filepath.Join(dir, "symlink")
+	if err := os.Symlink(private, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readOwnedPrivateFile(link, 4096); err == nil {
+		t.Fatal("followed a symlink")
+	}
+	if _, err := readOwnedPrivateFile(dir, 4096); err == nil {
+		t.Fatal("accepted a directory")
+	}
+	if os.Geteuid() == 0 {
+		foreign := write("foreign", 0600)
+		if err := os.Chown(foreign, 65534, 65534); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readOwnedPrivateFile(foreign, 4096); err == nil {
+			t.Fatal("accepted a file owned by another user")
+		}
+	}
 }
 
 func TestCentralRenewRejectsChangedPoolIdentity(t *testing.T) {
@@ -416,5 +471,72 @@ func TestSessionUnavailableErrorIsSafeForAnArbitraryCause(t *testing.T) {
 	}
 	if sessionUnavailableError(1, "p", nil) == nil {
 		t.Error("a nil cause produced a nil error, which the health report would drop silently")
+	}
+}
+
+func TestHealthErrorRedactsCredentialShapedText(t *testing.T) {
+	secrets := []string{
+		"ghs_0123456789abcdefghijABCDEFGHIJ",
+		"github_pat_11AAAAAAA0123456789_abcdefghijklmnop",
+		"eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJydW5uZXIifQ.c2lnbmF0dXJl",
+		"key123:secret456789",
+		"s3cr3t-session-value",
+	}
+	cause := errors.New(`unexpected status code: 401 Unauthorized; Authorization: token key123:secret456789; ` +
+		`Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJydW5uZXIifQ.c2lnbmF0dXJl body: {"message":"Bad credentials",` +
+		`"messageQueueAccessToken":"s3cr3t-session-value","token":"ghs_0123456789abcdefghijABCDEFGHIJ"} ` +
+		`github_pat_11AAAAAAA0123456789_abcdefghijklmnop`)
+	got := redactHealthError(sessionUnavailableError(7, "pool-abc", cause).Error())
+	for _, secret := range secrets {
+		if strings.Contains(got, secret) {
+			t.Errorf("health line leaks %q: %s", secret, got)
+		}
+	}
+	for _, want := range []string{"401 Unauthorized", "Bad credentials", "scale set 7", "pool-abc"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("health line %q lost %q", got, want)
+		}
+	}
+	if long := redactHealthError(strings.Repeat("x", 10000)); len(long) > healthErrorLimit+len("…") {
+		t.Errorf("health line not bounded: %d bytes", len(long))
+	}
+}
+
+// The config names transport_command, which the controller executes, so only
+// its owner or root may be able to change it. Readable modes stay accepted so
+// existing 0644 configs keep working.
+func TestControllerConfigMustNotBeWritableByOthers(t *testing.T) {
+	dir := t.TempDir()
+	config, _ := json.Marshal(map[string]any{
+		"central_url": "https://central.example.com", "central_credential_file": "/srv/runway/private/central.token",
+		"pool": "pool", "transport_command": []string{"python3", "/srv/runway/scripts/metal-guest-transport.py"},
+	})
+	path := filepath.Join(dir, "controller.json")
+	if err := os.WriteFile(path, config, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadControllerConfig(path); err != nil {
+		t.Fatalf("refused a readable owner-only-writable config: %v", err)
+	}
+	for _, mode := range []os.FileMode{0664, 0646} {
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadControllerConfig(path); err == nil {
+			t.Fatalf("accepted a config with mode %v", mode)
+		}
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.json")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadControllerConfig(link); err == nil {
+		t.Fatal("accepted a symlinked config")
 	}
 }

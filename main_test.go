@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -59,5 +61,49 @@ func TestScaleSetNameMatchesWhatAPoolAccepts(t *testing.T) {
 		if scaleSetName.MatchString(name) {
 			t.Errorf("the CLI would create %q, but a pool refuses it", name)
 		}
+	}
+}
+
+func TestGitHubAppKeyNeedsPrivateCustody(t *testing.T) {
+	t.Setenv("RUNWAY_GITHUB_TOKEN_FILE", "")
+	t.Setenv("RUNWAY_GITHUB_APP_CLIENT_ID", "Iv1.test")
+	t.Setenv("RUNWAY_GITHUB_APP_INSTALLATION_ID", "123")
+	t.Setenv("PATH", "")
+	dir := t.TempDir()
+	key := filepath.Join(dir, "app.pem")
+	if err := os.WriteFile(key, []byte("not a key"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.pem")
+	if err := os.Symlink(key, link); err != nil {
+		t.Fatal(err)
+	}
+	hard := filepath.Join(dir, "hard.pem")
+	refused := func(name string) {
+		t.Helper()
+		client, err := authenticatedClient(context.Background(), "https://github.com/test/repo")
+		if client != nil || err == nil || !strings.Contains(err.Error(), "private regular file") {
+			t.Fatalf("%s App key accepted: %v", name, err)
+		}
+	}
+	t.Setenv("RUNWAY_GITHUB_APP_PRIVATE_KEY_FILE", key)
+	refused("world-readable")
+	if err := os.Chmod(key, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RUNWAY_GITHUB_APP_PRIVATE_KEY_FILE", link)
+	refused("symlinked")
+	if err := os.Link(key, hard); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RUNWAY_GITHUB_APP_PRIVATE_KEY_FILE", key)
+	refused("multiply linked")
+	if err := os.Remove(hard); err != nil {
+		t.Fatal(err)
+	}
+	// A private single-link file passes custody and fails only as a key.
+	client, err := authenticatedClient(context.Background(), "https://github.com/test/repo")
+	if client != nil || err == nil || strings.Contains(err.Error(), "private regular file") {
+		t.Fatalf("private App key refused on custody: %v", err)
 	}
 }

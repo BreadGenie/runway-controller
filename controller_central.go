@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 )
@@ -146,7 +145,10 @@ func validateCentralEndpoint(raw string) error {
 
 func loadControllerConfig(path string) (controllerConfig, error) {
 	var cfg controllerConfig
-	data, err := os.ReadFile(path)
+	data, err := readTrustedConfigFile(path, 1<<20)
+	if errors.Is(err, errCacheInvalid) {
+		return cfg, errors.New("controller configuration must be a regular file, not a symlink, owned by this user or root and not group or world writable")
+	}
 	if err != nil {
 		return cfg, errors.New("cannot read controller configuration")
 	}
@@ -176,13 +178,9 @@ func newCentralRPC(cfg controllerConfig) (*centralRPC, error) {
 	if err := validateCentralEndpoint(cfg.CentralURL); err != nil {
 		return nil, err
 	}
-	info, err := os.Lstat(cfg.CredentialFile)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-		return nil, errors.New("Central credential must be a private regular file")
-	}
-	data, err := os.ReadFile(cfg.CredentialFile)
+	data, err := readOwnedPrivateFile(cfg.CredentialFile, 4096)
 	if err != nil {
-		return nil, errors.New("cannot read Central credential")
+		return nil, errors.New("Central credential must be a private regular file owned by the controller's user, not a symlink or hard link")
 	}
 	credential := strings.TrimSpace(string(data))
 	if !strings.Contains(credential, ":") || strings.ContainsAny(credential, "\r\n \t") {

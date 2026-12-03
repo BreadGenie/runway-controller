@@ -290,13 +290,16 @@ os.replace(path + ".tmp", path)
 print(json.dumps({k: binding[k] for k in ("vm_id", "firecracker_pid", "runner_id", "runner_name", "repository", "expires_at")}))
 PY
 
-	# Start the runner in the guest; the JIT config travels over SSH stdin.
+	# Start the runner in the guest; the JIT config travels over SSH stdin. As in
+	# guest/guest-runner.sh, the listener reads it from the runner's official
+	# ACTIONS_RUNNER_INPUT_JITCONFIG input, so it never appears in a command line
+	# (/proc/PID/cmdline is world-readable; environ is not).
 	guest_ssh "$vm" 'umask 077; install -o runner -g runner -m 0400 /dev/stdin /home/runner/.runway-jit
 systemd-run --unit=runway-runner -p User=runner -p Group=runner -p WorkingDirectory=/opt/runway/runner -p KillMode=control-group \
   --setenv=HOME=/home/runner --setenv=USER=runner --setenv=LOGNAME=runner --setenv=LANG=C.UTF-8 \
   --setenv=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   --setenv=RUNNER_TOOL_CACHE=/opt/hostedtoolcache --setenv=AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache \
-  /bin/bash -c "j=\$(cat /home/runner/.runway-jit); rm -f /home/runner/.runway-jit; exec /opt/runway/runner/bin/Runner.Listener run --jitconfig \"\$j\""' < "$work/jit"
+  /bin/bash -c "IFS= read -r j < /home/runner/.runway-jit; rm -f /home/runner/.runway-jit; [[ -n \$j ]] || exit 1; export ACTIONS_RUNNER_INPUT_JITCONFIG=\$j; unset j; exec /opt/runway/runner/bin/Runner.Listener run"' < "$work/jit"
 	rm -f "$work/jit"
 	sleep 10
 	guest_ssh "$vm" 'systemctl is-active runway-runner' >/dev/null || die "runner did not start"

@@ -946,8 +946,19 @@ def execute(payload, *, _paths=None):
         os.fsync(stream.fileno())
     os.chown(secret, 1001, 1001)
     wrapper = paths.wrapper
-    wrapper.write_text(payload['wrapper'])
-    wrapper.chmod(0o755)
+    try:
+        # As for the sudoers drop-in: a fresh clone has no wrapper, so create it new and
+        # never write through a symlink or into a file someone planted at this path.
+        handle = os.open(wrapper, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o700)
+    except OSError:
+        response.update(state=state())
+        return 1, response or None
+    with os.fdopen(handle, 'w') as stream:
+        stream.write(payload['wrapper'])
+        stream.flush()
+        os.fsync(stream.fileno())
+        # open() applies the umask; set the exact mode only once the content is complete.
+        os.fchmod(stream.fileno(), 0o755)
     started = call(['systemd-run', '--unit=runway-runner', '--uid=runner', '--gid=runner',
                     '-p', 'RuntimeMaxSec=' + str(runtime), '-p', 'WorkingDirectory=' + str(runner),
                     str(wrapper), str(runner), str(secret)])

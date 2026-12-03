@@ -21,7 +21,7 @@ Keep the Runway and Central worker queues and Atlas reconciliation running. Conf
 
 Set `runway_central_url` in the Runway site's config. Create a Central service user per Team and grant Team-wide server view, create and terminate access. Store its key and secret in the Runway Team Connection.
 
-Create a separate API-key user on Runway for the controller and assign it to the pool as `controller_user`. Save its `api_key:api_secret` in a private file outside the checkout with mode `0600`.
+Create a separate API-key user on Runway for the controller and assign it to the pool as `controller_user`. Save its `api_key:api_secret` in a private file outside the checkout with mode `0600`, owned by the account that runs the controller. The controller refuses a symlink, a hard-linked file, group or world permissions, or another owner.
 
 ## Prepare the pool
 
@@ -74,7 +74,7 @@ Create a private configuration file using deployment-specific absolute paths:
 }
 ```
 
-`key-file` and `known-hosts` are paths on Metal; `diagnostics-dir` is local to the controller. Known-host files are separated by VM ID. The transport requires Python 3 on the controller, Metal and guest, plus working SSH and `ip netns` on Metal. Keep configuration and diagnostic directories private. Diagnostics can contain workflow output and must be handled as sensitive logs.
+`key-file` and `known-hosts` are paths on Metal; `diagnostics-dir` is local to the controller. Known-host files are separated by VM ID. By default the first connection to a fresh guest trusts its host key (`accept-new`). Add `--pin-guest-host-key` to `transport_command` once every image the pool uses was built with the `runway-host-key` service (its manifest has `HOST_KEY_VSOCK_PORT`): the transport then reads the guest's host key over the VM's Firecracker vsock socket (`/run/metal/<vm>.vsock`, override with `--guest-vsock-dir`), which only Metal can reach, pins it, and connects with `StrictHostKeyChecking=yes`. A guest that cannot prove its key receives nothing, including the JIT configuration, and the controller retries until the lease deadline. The transport requires Python 3 on the controller, Metal and guest, plus working SSH and `ip netns` on Metal. Keep configuration and diagnostic directories private. Diagnostics can contain workflow output and must be handled as sensitive logs.
 
 `central_url` must use `https`: every call sends the service user's `api_key:api_secret` in an `Authorization` header, so plaintext HTTP is refused except for a literal `localhost`, `127.0.0.1` or `[::1]` endpoint. Hosts are matched after parsing, so lookalikes such as `localhost.example.com` and `127.0.0.1.example.com` are refused, as are userinfo, query strings, fragments and unspecified addresses like `0.0.0.0` and `[::]`. Runway must not redirect to another host; a redirect is reported as a rejected call. To test against a remote Runway site, forward a port to a loopback backend on the Runway host and point `central_url` at it:
 
@@ -84,11 +84,15 @@ ssh -N -L 127.0.0.1:8003:127.0.0.1:8000 operator@runway.example.com
 
 Set `"central_url": "http://127.0.0.1:8003"` and, when the backend routes by virtual host, `"central_host": "runway.example.com"` to match the configured site. Never forward to a non-loopback backend port.
 
-The controller uses the same GitHub authentication as the other CLI commands: the current `gh` credential, or `RUNWAY_GITHUB_APP_CLIENT_ID`, `RUNWAY_GITHUB_APP_INSTALLATION_ID`, and `RUNWAY_GITHUB_APP_PRIVATE_KEY_FILE`. GitHub App and Runway credentials remain outside guests. JIT material travels through stdin to the guest and is consumed by its runner wrapper.
+This loopback mode is for testing on a host where no other account can log in. Any local process that binds `127.0.0.1:8003` before the tunnel is up, or after it drops, receives the plaintext `api_key:api_secret`. The controller prints a warning at startup when `central_url` is HTTP. Use HTTPS on shared hosts.
+
+The controller uses the same GitHub authentication as the other CLI commands: the current `gh` credential, or `RUNWAY_GITHUB_APP_CLIENT_ID`, `RUNWAY_GITHUB_APP_INSTALLATION_ID`, and `RUNWAY_GITHUB_APP_PRIVATE_KEY_FILE` (a mode-`0600`, single-link regular file owned by the account running the command; a symlink is refused). GitHub App and Runway credentials remain outside guests. JIT material travels through stdin to the guest and is consumed by its runner wrapper.
 
 ```sh
 ./runway-controller --action controller --config /srv/runway/private/controller.json
 ```
+
+The configuration names `transport_command`, which the controller runs, so it must be a regular file (not a symlink) owned by the controller's account or root, and not group- or world-writable.
 
 Leave `owner_id` unset so each process gets a fresh identity. Only one process owns the pool at a time. Claims are fenced in Central; ownership renews while the process runs. Configure service supervision to restart on failures, allowing the existing owner lease to expire before takeover when necessary.
 

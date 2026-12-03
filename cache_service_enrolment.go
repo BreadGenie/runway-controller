@@ -45,32 +45,7 @@ func cacheServiceMeshAddress(ip netip.Addr, region uint16) bool {
 }
 
 func writeCacheCredential(path, token string) error {
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".cache-credential-")
-	if err != nil {
-		return err
-	}
-	name := f.Name()
-	defer os.Remove(name)
-	if _, err = f.WriteString(token); err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	if err = os.Rename(name, path); err != nil {
-		return err
-	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
+	return writePrivateFileAtomic(path, []byte(token))
 }
 
 type cacheSiteLeaseClient struct {
@@ -192,7 +167,9 @@ func exchangeCacheCredential(ctx context.Context, c cacheServiceConfig, client *
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
 		return err
 	}
-	current, err := os.ReadFile(path)
+	// The CLI runs as root, so these are root-owned private single-link files,
+	// as readOwnedFile requires; a symlink or loose mode is refused.
+	current, err := readOwnedFile(path, true, 4096)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -207,7 +184,7 @@ func exchangeCacheCredential(ctx context.Context, c cacheServiceConfig, client *
 		return errCacheCredentialRejected
 	}
 	pending := path + ".pending"
-	raw, err := os.ReadFile(pending)
+	raw, err := readOwnedFile(pending, true, 4096)
 	candidate := string(raw)
 	recovering := err == nil
 	if errors.Is(err, os.ErrNotExist) {

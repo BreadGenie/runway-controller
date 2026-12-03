@@ -169,7 +169,7 @@ Configuration is a version-1 JSON object with exactly these required keys:
   "audience": "https://cache-data.example.internal:8444",
   "certificate_file": "/etc/runway/service.crt",
   "private_key_file": "/etc/runway/service.key",
-  "signing_key_file": "/var/lib/runway-cache/signing.key",
+  "signing_key_file": "/etc/runway/signing-key.pem",
   "cache_data_ca_file": "/etc/runway/cache-data-ca.crt",
   "runway_url": "https://runway.example.com",
   "runway_credential_file": "/etc/runway/credential",
@@ -203,7 +203,7 @@ forwarded headers. The layout is `fdaa | region (16) | tenant (32) |
 padding (48) | VM (16)`. The service refuses other prefixes, other regions,
 IPv4 and tenant zero. The Runway site must return the same address, tenant
 and region, with an unexpired lease and verified job evidence matching the
-guest context. Renewal rechecks the same lease and job. Setup shares a
+guest context. Renewal rechecks the same lease and job. Cache requests reconfirm the lease with the Runway site every 30 seconds: a different, ended or missing (404) lease for the address revokes the session at once (so a reused address never inherits the old job's grant), and a site error is retried once per interval and tolerated for one more interval before requests are refused. Setup shares a
 2.5-second deadline. Each lease permits one enabled setup. The service keeps
 bounded nonce and session state until lease expiry or process restart.
 
@@ -221,6 +221,13 @@ actions are needed.
   `ExecStart=/usr/local/bin/runway-controller --action cache-service --config /etc/runway/cache-service.json`
 
 Install the unit templates from `deploy/regional-cache/systemd/`.
+The units run as root with an empty capability bounding set, `NoNewPrivileges`,
+`ProtectSystem=strict` and `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`.
+cache-data writes only `/var/lib/runway-cache` and cannot read the grant signing
+key; cache-service writes nothing and cannot read cache-data's journal, spools
+or configuration. Initialization (`ExecStartPre=+…cache-service-init`) runs
+unsandboxed because it writes `/etc/runway`. Keep the signing key in
+`/etc/runway`, outside cache-data's state directory.
 Use `Restart=on-failure` for both units. Provision protected configuration and
 directories before starting either unit. Generate the service signing key
 locally (the service does this on first start), provision its public key in
@@ -249,7 +256,10 @@ Managed objects live under `managed/<service-id>/<tenant>/…`. The random
 service id is created with the first journal and has the same durability and
 custody: upgrades and migrations retain it, while VM recreation without a
 journal gets a new id and never reads or adopts older objects. Startup needs no
-reset or tenant enumeration. Enabling a pool in Runway is sufficient; no team
+reset or tenant enumeration. All Teams share one 256-entry index. A Team holds at most 128
+entries and evicts its own least recently used entry past that; under a full
+index or byte pressure, eviction takes from the Team holding the most entries
+or bytes first, so no Team can starve or evict the others. A reservation hides nothing unless it can get both its slot and its bytes. Enabling a pool in Runway is sufficient; no team
 registry or service configuration change is needed.
 
 On bucket use, background maintenance writes a secret-free timestamp marker at
